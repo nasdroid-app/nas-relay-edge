@@ -1,0 +1,34 @@
+# Single-domain self-hosted NASDroid Relay example (automatic HTTPS via Let's Encrypt)
+# Replace nas.yourdomain.com with your own DNS A/AAAA record pointing directly to your VPS.
+# In NASDroid app: Remote Access -> Self-Hosted Relay -> enter "nas.yourdomain.com"
+
+nas.yourdomain.com {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:7480 {
+		header_up Host {http.request.host}
+		header_up X-Real-IP {remote_host}
+		header_up -CF-Connecting-IP
+		flush_interval -1
+		transport http {
+			keepalive off
+		}
+	}
+}
+
+# Optional: Multi-phone wildcard hosting on one VPS (requires wildcard TLS cert)
+# Each phone is automatically routed via https://mesh-<id>.nas.yourdomain.com
+#
+# *.nas.yourdomain.com {
+# 	tls /etc/caddy/certs/nas.yourdomain.com.pem /etc/caddy/certs/nas.yourdomain.com.key
+# 	encode zstd gzip
+# 	reverse_proxy 127.0.0.1:7480 {
+# 		header_up Host {http.request.host}
+# 		header_up X-Real-IP {remote_host}
+# 		header_up -CF-Connecting-IP
+# 		flush_interval -1
+# 		transport http {
+# 			keepalive off
+# 		}
+# 	}
+# }

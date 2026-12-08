@@ -1,0 +1,27 @@
+services:
+  nas-relay-edge:
+    build: .
+    container_name: nas-relay-edge
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      NAS_RELAY_STANDALONE: "${NAS_RELAY_STANDALONE:-true}"
+      NAS_RELAY_LISTEN: "${NAS_RELAY_LISTEN:-0.0.0.0:7443}"
+      NAS_RELAY_HTTP_LISTEN: "${NAS_RELAY_HTTP_LISTEN:-0.0.0.0:7480}"
+      NAS_RELAY_STUN_LISTEN: "${NAS_RELAY_STUN_LISTEN:-0.0.0.0:3478}"
+      NAS_RELAY_MAX_TUNNELS: "${NAS_RELAY_MAX_TUNNELS:-500}"
+      NAS_RELAY_PORTAL_URL: "${NAS_RELAY_PORTAL_URL:-none}"
+      NAS_RELAY_TRUST_CF_HEADER: "${NAS_RELAY_TRUST_CF_HEADER:-false}"
+      # Uncomment to require a shared secret from connecting phones:
+      # NAS_RELAY_EDGE_SECRET: "${NAS_RELAY_EDGE_SECRET:-}"
+    ports:
+      # Phone TLS 1.3 reverse tunnel (must be reachable directly from phones)
+      - "7443:7443/tcp"
+      # Local HTTP ingress — bind to 127.0.0.1 behind your HTTPS reverse proxy
+      - "127.0.0.1:7480:7480/tcp"
+      # Optional UDP STUN responder for WebRTC P2P direct transfers
+      - "3478:3478/udp"

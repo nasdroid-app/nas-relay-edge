@@ -1,0 +1,22 @@
+[Unit]
+Description=NASDroid Standalone Relay Edge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nasdroid
+Group=nasdroid
+EnvironmentFile=-/etc/nasdroid/relay-edge.env
+ExecStart=/usr/local/bin/nas-relay-edge
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
