@@ -1,12 +1,12 @@
 # Multi-stage static musl build for nas-relay-edge (~5 MB final image)
-FROM rust:1.85-alpine AS builder
+FROM rust:1-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --bin nas-relay-edge
+RUN cargo build --release --locked --bin nas-relay-edge
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

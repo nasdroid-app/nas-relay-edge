@@ -73,6 +73,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: nas-relay-edge-*
           path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
