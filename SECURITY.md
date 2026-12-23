@@ -8,7 +8,7 @@ Read our full security model, server data visibility table, minimal permissions 
 
 ## Reporting a Vulnerability or Audit Discrepancy
 
-If you discover a security vulnerability in `nas-relay-edge`, the NASDroid Android app, or any behavior that differs from our published security model, please report it privately first:
+If you discover a security vulnerability in `nas-relay-edge`, `nas-p2p`, the NASDroid Android app, or any behavior that differs from our published security model, please report it privately first:
 
 - Email: **security@nasdroid.com**
 

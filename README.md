@@ -1,11 +1,12 @@
-# NASDroid Relay & Community Hub
+# nas-relay-edge — Open-Source Self-Hosted Relay & WebRTC P2P Transport for NASDroid
 
-Open-source standalone relay server (`nas-relay-edge`), deployment templates, Android 24/7 keep-alive compatibility matrix, and community playbooks for **[NASDroid](https://nasdroid.com)**.
+Standalone Rust TLS 1.3 reverse-tunnel & UDP STUN relay server (`nas-relay-edge`), WebRTC DataChannel P2P engine (`nas-p2p`), Docker / systemd / Caddy / Nginx deployment templates, and Android 24/7 keep-alive compatibility matrix for **[NASDroid](https://nasdroid.com)** — the no-root, zero-account Android NAS server app.
 
-- Website: https://nasdroid.com
-- Security Model & 5-Minute Self-Audit: https://nasdroid.com/security
-- Community Channels: https://nasdroid.com/community
-- Google Play: https://play.google.com/store/apps/details?id=com.nasdroid
+- **Website:** https://nasdroid.com
+- **Self-Host Guide:** https://nasdroid.com/self-host
+- **Android App Releases & SHA-256:** https://nasdroid.com/releases
+- **Security Model & 5-Minute Self-Audit:** https://nasdroid.com/security
+- **Main App Hub, Playbooks & Issue Tracker:** https://github.com/nasdroid-app/nasdroid
 
 ---
 
@@ -15,7 +16,7 @@ We believe in being upfront about what is open source and what is not:
 
 | Component | License / Model | Why |
 |---|---|---|
-| **Standalone Relay (`nas-relay-edge`), tunnel wire protocol (`nas-proto`), mesh transport (`nas-mesh`), Docker/deployment configs & community docs** | **Open Source (Apache-2.0)** | Anyone who prefers not to rely on official relay servers can audit, build, and host their own unlimited relay on any $4 VPS in 3 minutes—zero lock-in. |
+| **Standalone Relay (`nas-relay-edge`), tunnel wire protocol (`nas-proto`), mesh transport (`nas-mesh`), WebRTC P2P transport (`nas-p2p`), Docker/deployment configs & community docs** | **Open Source (Apache-2.0)** | The entire remote transport layer—both encrypted reverse-tunnel relay and peer-to-peer WebRTC DataChannel proxy—is auditable and buildable from source. Anyone who prefers not to rely on official relay servers can host their own unlimited relay on any $4 VPS in 3 minutes—zero lock-in. |
 | **NASDroid Android App & Official Managed Coordinator** | **Closed Source (Free Local-First Core)** | All local NAS protocols (SMB, WebDAV, S3, SFTP, FTP/FTPS, DLNA, OpenSubsonic, OPDS, MCP), Web Console, PWA, instant local search, and self-hosted relay support are permanently free with zero accounts, zero ads, and zero trackers. Optional Pro only funds managed official relay bandwidth. |
 
 ---
@@ -27,6 +28,26 @@ We believe in being upfront about what is open source and what is not:
 - **TLS 1.3 reverse tunnel** on TCP `:7443` with Ed25519 device authentication
 - **Built-in UDP STUN responder** on UDP `:3478` for WebRTC P2P direct transfers
 - **Custom domain friendly**: works with a single domain (`nas.yourdomain.com`) for one phone, or wildcard (`*.nas.yourdomain.com`) for multiple phones behind any HTTPS reverse proxy
+
+## Open-Source Transport Crates (`crates/`)
+
+- `crates/nas-proto` — Ed25519/X25519 device identity (`mesh_id`), signed control/tunnel framing, and revocation primitives
+- `crates/nas-mesh` — TLS 1.3 reverse tunnel client/server, SNI/Host routing, metering, and status pages
+- `crates/nas-p2p` — Pure-Rust WebRTC DataChannel P2P transport (`webrtc` + `ring`, zero OpenSSL) multiplexing browser HTTP/1.1 requests over DTLS/SCTP `"nas-data"` frames with strict `/api/*` path validation, spoofed-header stripping, and backpressure-paced loopback streaming
+- `crates/nas-relay-edge` — Standalone single-binary relay edge server + built-in UDP STUN responder
+
+### Test Direct WebRTC P2P from the CLI (`p2p_client` example)
+
+You can test a direct peer-to-peer `"nas-data"` WebRTC connection against your own NASDroid host (HTTP or HTTPS) using the bundled example:
+
+```bash
+cargo run -p nas-p2p --example p2p_client -- \
+  --url https://nas.yourdomain.com \
+  --passcode 123456 \
+  --path /api/status
+```
+
+Pass `--out ./file.bin` with `--path /api/files/...` to stream a file directly over WebRTC P2P (zero relay data bytes).
 
 ---
 

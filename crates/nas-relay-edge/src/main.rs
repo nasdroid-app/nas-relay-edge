@@ -1,4 +1,5 @@
 mod stun;
+mod sys_metrics;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const COORDINATOR_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_HEARTBEAT_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const HEARTBEAT_ENDPOINT_SUFFIX: &str = "/v1/edge/heartbeat";
 
@@ -76,14 +78,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let standalone =
         parse_env_bool("NAS_RELAY_STANDALONE").unwrap_or_else(|| coord_url.trim().is_empty());
     let is_official = parse_env_bool("NAS_RELAY_OFFICIAL").unwrap_or(!standalone);
-    // Optional strict mesh-allowlist mode (`NAS_RELAY_REQUIRE_KNOWN_MESH=true|1`).
-    // Defaults to `false` for backward compatibility. When enabled in coordinated mode
-    // (`!standalone`), `RelayEdgeServer` rejects any `mesh_id` absent from the quota table
-    // synced by Coordinator heartbeats (`ERR_UNKNOWN_MESH`). When coordinator heartbeat sync
-    // is active, enforcement turns on immediately after the first successful sync so cold-start
-    // reconnects do not race the initial quota snapshot.
-    let require_known_mesh =
-        !standalone && parse_env_bool("NAS_RELAY_REQUIRE_KNOWN_MESH").unwrap_or(false);
     let trust_cf_header = parse_env_bool("NAS_RELAY_TRUST_CF_HEADER").unwrap_or(false);
     let coordinator_sync_enabled =
         !standalone && !coord_url.trim().is_empty() && !public_ip.trim().is_empty();
@@ -116,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         RelayEdgeServer::new()
     };
+    edge.set_edge_identity(&edge_id, &region);
     edge.set_max_tunnels(max_tunnels.max(1) as usize);
     edge.set_min_protocol_version(min_protocol_version);
     edge.set_trust_cf_header(trust_cf_header);
@@ -124,8 +119,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PortalUrlConfig::Disabled => edge.set_portal_url(None),
         PortalUrlConfig::Custom(url) => edge.set_portal_url(Some(url)),
     }
-    if require_known_mesh && !coordinator_sync_enabled {
-        edge.set_require_known_mesh(true);
+
+    let mut cached_tls: Option<TlsConnector> = None;
+    let mut telemetry_sampler =
+        sys_metrics::EdgeTelemetrySampler::new(edge.total_bytes_metered());
+    let mut initial_sync_ran = false;
+    if coordinator_sync_enabled && addr.port() != 0 {
+        initial_sync_ran = true;
+        match perform_coordinator_sync_tick(
+            &coord_url,
+            &edge_secret,
+            &edge_id,
+            &region,
+            &label,
+            &public_ip,
+            &public_ipv6,
+            addr.port(),
+            max_tunnels,
+            &edge,
+            &mut telemetry_sampler,
+            &mut cached_tls,
+        )
+        .await
+        {
+            Ok(()) => {
+                println!("  initial coordinator sync completed before tunnel bind");
+            }
+            Err(err) => {
+                eprintln!(
+                    "nas-relay-edge WARNING: initial coordinator sync failed: {err}; starting normally and retrying every {}s",
+                    COORDINATOR_SYNC_INTERVAL.as_secs()
+                );
+            }
+        }
     }
 
     let shutdown = CancellationToken::new();
@@ -151,37 +177,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "coordinated"
     };
     println!(
-        "nas-relay-edge [{edge_id} / {region} / {mode_label}] tunnel={bound} http_ingress={http_bound} stun={stun_status} official={is_official} max_tunnels={} require_known_mesh={require_known_mesh} min_proto={}",
+        "nas-relay-edge [{edge_id} / {region} / {mode_label}] tunnel={bound} http_ingress={http_bound} stun={stun_status} official={is_official} max_tunnels={} min_proto={}",
         edge.max_tunnels(),
         edge.min_protocol_version()
     );
 
     if coordinator_sync_enabled {
-        println!("  coordinator sync enabled -> {coord_url} (30s interval)");
+        println!(
+            "  coordinator sync enabled -> {coord_url} ({}s interval)",
+            COORDINATOR_SYNC_INTERVAL.as_secs()
+        );
         let sync_edge = edge.clone();
         let sync_stop = shutdown.clone();
         let listen_port = bound.port();
         tokio::spawn(async move {
-            let mut cached_tls: Option<TlsConnector> = None;
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            let mut interval = make_coordinator_sync_interval(initial_sync_ran);
             loop {
                 tokio::select! {
                     _ = sync_stop.cancelled() => break,
                     _ = interval.tick() => {
-                        if matches!(
-                            parse_coordinator_url(&coord_url),
-                            Ok(CoordinatorEndpoint { scheme: CoordinatorScheme::Https, .. })
-                        ) && cached_tls.is_none()
-                        {
-                            match build_system_tls_connector() {
-                                Ok(conn) => cached_tls = Some(conn),
-                                Err(err) => {
-                                    eprintln!("relay-edge heartbeat TLS init error: {err}");
-                                    continue;
-                                }
-                            }
-                        }
-                        match push_heartbeat_and_sync(
+                        if let Err(err) = perform_coordinator_sync_tick(
                             &coord_url,
                             &edge_secret,
                             &edge_id,
@@ -192,19 +207,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             listen_port,
                             max_tunnels,
                             &sync_edge,
-                            cached_tls.as_ref(),
+                            &mut telemetry_sampler,
+                            &mut cached_tls,
                         )
                         .await
                         {
-                            Ok(()) => {
-                                if require_known_mesh && !sync_edge.require_known_mesh() {
-                                    sync_edge.set_require_known_mesh(true);
-                                    println!("  strict known-mesh enforcement enabled after initial coordinator sync");
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("relay-edge heartbeat sync error: {err}");
-                            }
+                            eprintln!("relay-edge heartbeat sync error: {err}");
                         }
                     }
                 }
@@ -588,6 +596,71 @@ fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn ensure_coordinator_tls_connector(
+    coord_url: &str,
+    cached_tls: &mut Option<TlsConnector>,
+) -> Result<(), String> {
+    if matches!(
+        parse_coordinator_url(coord_url),
+        Ok(CoordinatorEndpoint {
+            scheme: CoordinatorScheme::Https,
+            ..
+        })
+    ) && cached_tls.is_none()
+    {
+        *cached_tls = Some(build_system_tls_connector()?);
+    }
+    Ok(())
+}
+
+fn make_coordinator_sync_interval(initial_sync_ran: bool) -> tokio::time::Interval {
+    let mut interval = if initial_sync_ran {
+        tokio::time::interval_at(
+            tokio::time::Instant::now() + COORDINATOR_SYNC_INTERVAL,
+            COORDINATOR_SYNC_INTERVAL,
+        )
+    } else {
+        tokio::time::interval(COORDINATOR_SYNC_INTERVAL)
+    };
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_coordinator_sync_tick(
+    coord_url: &str,
+    edge_secret: &str,
+    edge_id: &str,
+    region: &str,
+    label: &str,
+    public_ip: &str,
+    public_ipv6: &str,
+    listen_port: u16,
+    max_tunnels: i64,
+    edge: &RelayEdgeServer,
+    telemetry_sampler: &mut sys_metrics::EdgeTelemetrySampler,
+    cached_tls: &mut Option<TlsConnector>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ensure_coordinator_tls_connector(coord_url, cached_tls)?;
+    let telemetry = telemetry_sampler.sample(edge.total_bytes_metered());
+    push_heartbeat_and_sync_with_telemetry(
+        coord_url,
+        edge_secret,
+        edge_id,
+        region,
+        label,
+        public_ip,
+        public_ipv6,
+        listen_port,
+        max_tunnels,
+        edge,
+        &telemetry,
+        cached_tls.as_ref(),
+    )
+    .await
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn push_heartbeat_and_sync(
     coord_url: &str,
@@ -602,7 +675,41 @@ async fn push_heartbeat_and_sync(
     edge: &RelayEdgeServer,
     tls_connector: Option<&TlsConnector>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let default_telemetry = sys_metrics::EdgeTelemetrySnapshot::default();
+    push_heartbeat_and_sync_with_telemetry(
+        coord_url,
+        edge_secret,
+        edge_id,
+        region,
+        label,
+        public_ip,
+        public_ipv6,
+        listen_port,
+        max_tunnels,
+        edge,
+        &default_telemetry,
+        tls_connector,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn push_heartbeat_and_sync_with_telemetry(
+    coord_url: &str,
+    edge_secret: &str,
+    edge_id: &str,
+    region: &str,
+    label: &str,
+    public_ip: &str,
+    public_ipv6: &str,
+    listen_port: u16,
+    max_tunnels: i64,
+    edge: &RelayEdgeServer,
+    telemetry: &sys_metrics::EdgeTelemetrySnapshot,
+    tls_connector: Option<&TlsConnector>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let deltas = edge.take_usage_deltas();
+    let alias_hits = edge.take_alias_hits();
     let res = push_heartbeat_and_sync_inner(
         coord_url,
         edge_secret,
@@ -614,12 +721,15 @@ async fn push_heartbeat_and_sync(
         listen_port,
         max_tunnels,
         edge,
+        telemetry,
         &deltas,
+        &alias_hits,
         tls_connector,
     )
     .await;
     if res.is_err() {
         edge.restore_usage_deltas(&deltas);
+        edge.restore_alias_hits(&alias_hits);
     }
     res
 }
@@ -636,7 +746,9 @@ async fn push_heartbeat_and_sync_inner(
     listen_port: u16,
     max_tunnels: i64,
     edge: &RelayEdgeServer,
+    telemetry: &sys_metrics::EdgeTelemetrySnapshot,
     deltas: &HashMap<String, i64>,
+    alias_hits: &HashMap<String, u64>,
     tls_connector: Option<&TlsConnector>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let endpoint = parse_coordinator_url(coord_url)?;
@@ -644,7 +756,14 @@ async fn push_heartbeat_and_sync_inner(
         return Err("edge secret contains invalid control characters".into());
     }
 
-    let payload = serde_json::json!({
+    let mesh_rtts = edge.active_tunnel_rtts();
+    let avg_rtt_ms: i64 = if mesh_rtts.is_empty() {
+        0
+    } else {
+        let sum: u64 = mesh_rtts.values().map(|&v| v as u64).sum();
+        ((sum + (mesh_rtts.len() as u64 / 2)) / mesh_rtts.len() as u64) as i64
+    };
+    let mut body = serde_json::json!({
         "edge_id": edge_id,
         "region": region,
         "label": label,
@@ -653,10 +772,26 @@ async fn push_heartbeat_and_sync_inner(
         "listen_port": listen_port,
         "max_tunnels": max_tunnels,
         "active_tunnels": edge.active_tunnel_count() as i64,
+        "active_streams": edge.active_stream_count() as i64,
         "bytes_relayed": edge.total_bytes_metered() as i64,
+        "bandwidth_mbps": telemetry.bandwidth_mbps.max(0),
+        "bandwidth_kbps": telemetry.bandwidth_kbps.max(0),
+        "mem_used_mb": telemetry.mem_used_mb.max(0),
+        "mem_total_mb": telemetry.mem_total_mb.max(0),
+        "avg_rtt_ms": avg_rtt_ms,
+        "mesh_rtts": mesh_rtts,
         "usage_deltas": deltas,
-    })
-    .to_string();
+        "alias_hits": alias_hits,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(cpu) = telemetry.cpu_pct {
+            obj.insert("cpu_pct".to_string(), serde_json::json!(cpu));
+        }
+        if let Some(load) = telemetry.load_1m {
+            obj.insert("load_1m".to_string(), serde_json::json!(load));
+        }
+    }
+    let payload = body.to_string();
 
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nas-relay-edge/0.1\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nX-Edge-Secret: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -777,9 +912,6 @@ mod tests {
         let edge = RelayEdgeServer::new();
         edge.set_max_tunnels(parse_max_tunnels(Some("42")) as usize);
         assert_eq!(edge.max_tunnels(), 42);
-        assert!(!edge.require_known_mesh());
-        edge.set_require_known_mesh(true);
-        assert!(edge.require_known_mesh());
     }
 
     #[test]
@@ -1303,5 +1435,191 @@ mod tests {
             parse_portal_url_env(Some("https://nas.example.com")),
             PortalUrlConfig::Custom(ref u) if u == "https://nas.example.com"
         ));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_sends_host_load_streams_and_bandwidth_telemetry() {
+        let edge = RelayEdgeServer::new();
+        let telemetry = sys_metrics::EdgeTelemetrySnapshot {
+            bandwidth_kbps: 12_500,
+            bandwidth_mbps: 13,
+            cpu_pct: Some(37.4),
+            mem_used_mb: 512,
+            mem_total_mb: 2048,
+            load_1m: Some(0.85),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_head, body) = read_full_http_request(&mut sock).await;
+            let resp_body = r#"{"ok":true,"banned_meshes":[],"aliases":{},"quotas":[]}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            sock.write_all(wire.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        });
+
+        push_heartbeat_and_sync_with_telemetry(
+            &format!("http://{addr}"),
+            "edge_sec",
+            "us-buf-1",
+            "US",
+            "US East",
+            "203.0.113.40",
+            "",
+            7443,
+            500,
+            &edge,
+            &telemetry,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let sent = srv.await.unwrap();
+        assert_eq!(sent["active_streams"], 0);
+        assert_eq!(sent["bandwidth_kbps"], 12_500);
+        assert_eq!(sent["bandwidth_mbps"], 13);
+        assert_eq!(sent["cpu_pct"], 37.4);
+        assert_eq!(sent["mem_used_mb"], 512);
+        assert_eq!(sent["mem_total_mb"], 2048);
+        assert_eq!(sent["load_1m"], 0.85);
+    }
+
+    #[tokio::test]
+    async fn initial_sync_tick_prepopulates_quotas_reuses_tls_and_delays_second_interval_tick() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert_key.cert.der().clone();
+        let key_der = rustls_pki_types::PrivateKeyDer::try_from(
+            cert_key.signing_key.serialize_der(),
+        )
+        .unwrap();
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut cached_tls = Some(TlsConnector::from(Arc::new(client_cfg)));
+
+        let mesh_id = "mesh_aaaa1111bbbb2222";
+        let edge = RelayEdgeServer::new();
+        let mut sampler = sys_metrics::EdgeTelemetrySampler::new(edge.total_bytes_metered());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            for quota in [123_456u64, 654_321u64] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let (_head, body) = read_full_http_request(&mut tls).await;
+                let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(req_json["listen_port"], 7443);
+
+                let resp_body = serde_json::json!({
+                    "ok": true,
+                    "banned_meshes": [],
+                    "aliases": {},
+                    "quotas": [
+                        { "mesh_id": mesh_id, "remaining_bytes": quota, "speed_cap_mbps": 25 }
+                    ]
+                })
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                tls.write_all(wire.as_bytes()).await.unwrap();
+                tls.shutdown().await.unwrap();
+            }
+        });
+
+        // Initial pre-serve sync tick + second background-loop tick both reuse cached_tls
+        perform_coordinator_sync_tick(
+            &format!("https://localhost:{port}"),
+            "sec",
+            "edge-init-1",
+            "SG",
+            "Init Edge",
+            "203.0.113.50",
+            "",
+            7443,
+            500,
+            &edge,
+            &mut sampler,
+            &mut cached_tls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(edge.remaining_quota(mesh_id), 123_456);
+        assert_eq!(edge.speed_cap_mbps(mesh_id), 25);
+        assert!(cached_tls.is_some());
+
+        perform_coordinator_sync_tick(
+            &format!("https://localhost:{port}"),
+            "sec",
+            "edge-init-1",
+            "SG",
+            "Init Edge",
+            "203.0.113.50",
+            "",
+            7443,
+            500,
+            &edge,
+            &mut sampler,
+            &mut cached_tls,
+        )
+        .await
+        .unwrap();
+        server_task.await.unwrap();
+        assert_eq!(edge.remaining_quota(mesh_id), 654_321);
+
+        // Background sync interval waits 30s when initial sync already ran, and ticks immediately otherwise
+        let mut immediate = make_coordinator_sync_interval(false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), immediate.tick())
+                .await
+                .is_ok(),
+            "interval should tick immediately when initial sync did not run"
+        );
+        let mut delayed = make_coordinator_sync_interval(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), delayed.tick())
+                .await
+                .is_err(),
+            "interval must wait 30s before second tick when initial sync already ran"
+        );
+    }
+
+    #[test]
+    fn set_edge_identity_wires_edge_id_and_region_on_relay_server() {
+        let edge = RelayEdgeServer::new();
+        assert_eq!(edge.edge_identity(), (String::new(), String::new()));
+
+        edge.set_edge_identity("hk-1", "HK");
+        assert_eq!(
+            edge.edge_identity(),
+            ("hk-1".to_string(), "HK".to_string())
+        );
+
+        let standalone = RelayEdgeServer::new_standalone();
+        standalone.set_edge_identity("  self-hosted-1  ", " LAN ");
+        assert_eq!(
+            standalone.edge_identity(),
+            ("self-hosted-1".to_string(), "LAN".to_string())
+        );
     }
 }

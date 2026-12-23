@@ -3,17 +3,19 @@ resolver = "2"
 members = [
     "crates/nas-proto",
     "crates/nas-mesh",
+    "crates/nas-p2p",
     "crates/nas-relay-edge",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 base64 = "0.22"
 blake3 = "1.5"
+bytes = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 rand = "0.8"

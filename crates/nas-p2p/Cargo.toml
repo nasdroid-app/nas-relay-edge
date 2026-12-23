@@ -1,0 +1,25 @@
+[package]
+name = "nas-p2p"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+rtc-ice = "0.21.2"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+webrtc = { version = "0.21.2", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+
+[dev-dependencies]
+base64.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true

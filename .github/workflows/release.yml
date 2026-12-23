@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   build-linux:
     needs: test
@@ -55,7 +55,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo build --release --target ${{ matrix.target }} --bin nas-relay-edge
+          cargo build --release --locked --target ${{ matrix.target }} --bin nas-relay-edge
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/nas-relay-edge" "dist/${{ matrix.artifact }}"
           file "dist/${{ matrix.artifact }}"

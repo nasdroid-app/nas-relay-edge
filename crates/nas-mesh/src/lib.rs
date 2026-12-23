@@ -4,7 +4,7 @@ mod status_page;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,16 +63,17 @@ const TOKEN_BUCKET_BYTES_PER_MBPS: f64 = 125_000.0;
 const TOKEN_BUCKET_BURST_SECS: f64 = 0.25;
 const TOKEN_BUCKET_MIN_BURST_BYTES: f64 = 65_536.0;
 const QUOTA_EXCEEDED_PLAIN_BODY: &str = "Official relay bandwidth quota exceeded (bidirectional metering). WebRTC P2P signaling remains available; top up, upgrade, or switch to a self-hosted relay.";
+const RELAY_PING_PATH: &str = "/__nasdroid_relay_ping";
 
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const RELAY_STREAM_RX_CAP: usize = 64; // 64 * 64 KiB = 4 MiB per downstream HTTP stream
-const PHONE_STREAM_RX_CAP: usize = 64; // 64 * 64 KiB = 4 MiB per local HTTP request stream
+const STREAM_CHUNK_BYTES: usize = 16 * 1024;
+const RELAY_STREAM_RX_CAP: usize = 256; // 256 * 16 KiB = 4 MiB per downstream HTTP stream
+const PHONE_STREAM_RX_CAP: usize = 256; // 256 * 16 KiB = 4 MiB per local HTTP request stream
 const RELAY_STREAM_STALL_TIMEOUT_SINGLE: Duration = Duration::from_millis(500);
 const RELAY_STREAM_STALL_TIMEOUT_MULTI: Duration = Duration::from_millis(250);
 const PHONE_LOCAL_RX_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 const ORPHAN_CLOSE_COOLDOWN: Duration = Duration::from_millis(500);
 const ORPHAN_CLOSE_MAX_TRACKED: usize = 256;
-const HTTP_HEADER_PEEK_LIMIT: usize = 16 * 1024;
+const HTTP_HEADER_PEEK_LIMIT: usize = 32 * 1024;
 const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
@@ -87,7 +88,7 @@ const TUNNEL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const TUNNEL_BACKOFF_PROTOCOL_TOO_OLD: Duration = Duration::from_secs(60);
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-const TUNNEL_TCP_NOTSENT_LOWAT_BYTES: libc::c_int = 64 * 1024;
+const TUNNEL_TCP_NOTSENT_LOWAT_BYTES: libc::c_int = 32 * 1024;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 const TUNNEL_SO_SNDBUF_BYTES: libc::c_int = 256 * 1024;
 
@@ -96,7 +97,7 @@ const TUNNEL_SO_SNDBUF_BYTES: libc::c_int = 256 * 1024;
 /// Without `TCP_NOTSENT_LOWAT` and an explicit `SO_SNDBUF` cap, Linux auto-tunes kernel
 /// `Send-Q` up to `tcp_wmem` max (4–16 MiB), letting bulk uploads queue megabytes ahead
 /// of userspace strict-priority `Pong` and `StreamOpen` frames. Capping unsent bytes at
-/// 64 KiB and `SO_SNDBUF` at 256 KiB preserves full BDP in-flight packets while keeping
+/// 32 KiB and `SO_SNDBUF` at 256 KiB preserves full BDP in-flight packets while keeping
 /// control frames responsive on slow WAN links.
 fn configure_tunnel_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -449,6 +450,7 @@ impl OrphanCloseLimiter {
 
 #[derive(Clone)]
 struct ActiveTunnel {
+    mesh_id: String,
     mesh_label: String,
     device_id: String,
     cancel: CancellationToken,
@@ -460,6 +462,7 @@ struct ActiveTunnel {
     negotiated_capabilities: Vec<String>,
     use_binary_data: bool,
     is_tls: bool,
+    rtt_ms: Arc<AtomicU32>,
 }
 
 fn make_stream_data_frame(stream_id: u32, payload: Vec<u8>, use_binary_data: bool) -> WireFrame {
@@ -498,13 +501,14 @@ pub struct RelayEdgeServer {
 
 struct RelayState {
     standalone_mode: bool,
+    edge_id: String,
+    edge_region: String,
     min_protocol_version: u16,
     max_tunnels: usize,
     max_streams_per_tunnel: usize,
     max_http_ingress_conns: usize,
     max_tunnel_conns_override: Option<usize>,
     max_tracked_quotas: usize,
-    require_known_mesh: bool,
     trust_cf_header: bool,
     portal_url_override: Option<Option<String>>,
     shared_secret: Option<String>,
@@ -520,6 +524,8 @@ struct RelayState {
     revoked_devices: HashMap<String, u64>,
     banned_meshes: HashMap<String, String>,
     aliases: HashMap<String, String>,
+    /// Unreported per-alias HTTP hit counts keyed by normalized lowercase alias label.
+    alias_hits: HashMap<String, u64>,
     active_tunnels: HashMap<String, ActiveTunnel>,
     tunnels_by_label: HashMap<String, String>,
     vouchers: HashMap<String, u64>,
@@ -535,13 +541,14 @@ impl Default for RelayState {
     fn default() -> Self {
         Self {
             standalone_mode: false,
+            edge_id: String::new(),
+            edge_region: String::new(),
             min_protocol_version: 1,
             max_tunnels: DEFAULT_MAX_TUNNELS,
             max_streams_per_tunnel: DEFAULT_MAX_STREAMS_PER_TUNNEL,
             max_http_ingress_conns: DEFAULT_MAX_HTTP_INGRESS_CONNS,
             max_tunnel_conns_override: None,
             max_tracked_quotas: MAX_TRACKED_QUOTAS,
-            require_known_mesh: false,
             trust_cf_header: false,
             portal_url_override: None,
             shared_secret: None,
@@ -554,6 +561,7 @@ impl Default for RelayState {
             revoked_devices: HashMap::new(),
             banned_meshes: HashMap::new(),
             aliases: HashMap::new(),
+            alias_hits: HashMap::new(),
             active_tunnels: HashMap::new(),
             tunnels_by_label: HashMap::new(),
             vouchers: HashMap::new(),
@@ -628,6 +636,26 @@ impl RelayEdgeServer {
             .unwrap_or(false)
     }
 
+    /// Configure this relay edge's public node identity (`edge_id` and `region`) reported by
+    /// the zero-billing local `/__nasdroid_relay_ping` diagnostic probe.
+    pub fn set_edge_identity(&self, edge_id: impl Into<String>, region: impl Into<String>) {
+        let id = edge_id.into().trim().to_string();
+        let reg = region.into().trim().to_string();
+        if let Ok(mut st) = self.inner.lock() {
+            st.edge_id = id;
+            st.edge_region = reg;
+        }
+    }
+
+    /// Return this relay edge's configured `(edge_id, region)` identity (default `("", "")`).
+    pub fn edge_identity(&self) -> (String, String) {
+        self.inner
+            .lock()
+            .ok()
+            .map(|st| (st.edge_id.clone(), st.edge_region.clone()))
+            .unwrap_or_default()
+    }
+
     pub fn set_min_protocol_version(&self, min_ver: u16) {
         if let Ok(mut st) = self.inner.lock() {
             st.min_protocol_version = min_ver.max(1);
@@ -670,12 +698,6 @@ impl RelayEdgeServer {
             .unwrap_or(DEFAULT_MAX_STREAMS_PER_TUNNEL)
     }
 
-    pub fn set_require_known_mesh(&self, require: bool) {
-        if let Ok(mut st) = self.inner.lock() {
-            st.require_known_mesh = require;
-        }
-    }
-
     /// Opt in to trusting `CF-Connecting-IP` from trusted local/private reverse proxies on HTTP ingress.
     /// Defaults to `false` so spoofed `CF-Connecting-IP` headers are ignored unless proxied behind Cloudflare.
     pub fn set_trust_cf_header(&self, trust: bool) {
@@ -713,14 +735,6 @@ impl RelayEdgeServer {
             Some(explicit) => explicit,
             None => is_official_relay.then(|| status_page::DEFAULT_OFFICIAL_PORTAL_URL.to_string()),
         }
-    }
-
-    pub fn require_known_mesh(&self) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .map(|st| st.require_known_mesh)
-            .unwrap_or(false)
     }
 
     pub fn set_per_ip_handshake_limit(&self, max: usize, window: Duration) {
@@ -1023,6 +1037,31 @@ impl RelayEdgeServer {
         }
     }
 
+    /// Atomically drain unreported per-alias HTTP ingress hit counts for reporting to Coordinator.
+    pub fn take_alias_hits(&self) -> HashMap<String, u64> {
+        if let Ok(mut st) = self.inner.lock() {
+            st.alias_hits.drain().filter(|(_, v)| *v > 0).collect()
+        } else {
+            HashMap::new()
+        }
+    }
+
+    /// Restore previously drained alias hits if a Coordinator heartbeat request fails.
+    pub fn restore_alias_hits(&self, hits: &HashMap<String, u64>) {
+        if hits.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = self.inner.lock() {
+            for (alias, &cnt) in hits {
+                if cnt == 0 || !st.aliases.contains_key(alias) {
+                    continue;
+                }
+                let entry = st.alias_hits.entry(alias.clone()).or_insert(0);
+                *entry = entry.saturating_add(cnt);
+            }
+        }
+    }
+
     pub fn add_voucher(&self, code: impl Into<String>, quota_bytes: u64) {
         if let Ok(mut st) = self.inner.lock() {
             st.vouchers.insert(code.into(), quota_bytes);
@@ -1132,6 +1171,49 @@ impl RelayEdgeServer {
             .ok()
             .map(|st| st.active_tunnels.len())
             .unwrap_or(0)
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        let tunnels: Vec<ActiveTunnel> = self
+            .inner
+            .lock()
+            .ok()
+            .map(|st| {
+                st.active_tunnels
+                    .values()
+                    .filter(|t| !t.cancel.is_cancelled())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        tunnels
+            .into_iter()
+            .map(|t| t.streams.lock().map(|m| m.len()).unwrap_or(0))
+            .sum()
+    }
+
+    /// Returns the latest server-measured tunnel Ping/Pong RTT (in milliseconds) for each
+    /// connected canonical `mesh_id` that has completed at least one RTT probe.
+    pub fn active_tunnel_rtts(&self) -> HashMap<String, u32> {
+        let mut rtts: HashMap<String, u32> = HashMap::new();
+        if let Ok(st) = self.inner.lock() {
+            for t in st.active_tunnels.values() {
+                if t.cancel.is_cancelled() || t.mesh_id.is_empty() {
+                    continue;
+                }
+                let ms = t.rtt_ms.load(Ordering::Relaxed);
+                if ms > 0 {
+                    rtts.entry(t.mesh_id.clone())
+                        .and_modify(|cur| {
+                            if ms < *cur {
+                                *cur = ms;
+                            }
+                        })
+                        .or_insert(ms);
+                }
+            }
+        }
+        rtts
     }
 
     pub fn active_tunnel_protocol_summary(&self) -> HashMap<u16, usize> {
@@ -1291,7 +1373,7 @@ impl RelayEdgeServer {
     fn resolve_tunnel_for_host(&self, raw_host: &str) -> TunnelRouteResult {
         let host = strip_host_port(raw_host);
         let first_label = host.split('.').next().unwrap_or("");
-        let Ok(st) = self.inner.lock() else {
+        let Ok(mut st) = self.inner.lock() else {
             return TunnelRouteResult::NotFound;
         };
 
@@ -1313,11 +1395,13 @@ impl RelayEdgeServer {
 
         // 2. Custom vanity alias (e.g. `xiaoming.go.nasdroid.link`)
         if !first_label.is_empty() {
-            if let Some(mesh_label) = st.aliases.get(first_label) {
-                if st.banned_meshes.contains_key(mesh_label) {
+            if let Some(mesh_label) = st.aliases.get(first_label).cloned() {
+                if st.banned_meshes.contains_key(&mesh_label) {
                     return TunnelRouteResult::Banned;
                 }
-                if let Some(dev_id) = st.tunnels_by_label.get(mesh_label) {
+                let hit = st.alias_hits.entry(first_label.to_string()).or_insert(0);
+                *hit = hit.saturating_add(1);
+                if let Some(dev_id) = st.tunnels_by_label.get(&mesh_label) {
                     if let Some(t) = st.active_tunnels.get(dev_id) {
                         if !t.cancel.is_cancelled() {
                             return TunnelRouteResult::Found(t.clone());
@@ -1477,11 +1561,62 @@ impl RelayEdgeServer {
             Ok(b) if !b.is_empty() => b,
             _ => return,
         };
+        if find_any_header_end(&initial_buf).is_none() {
+            let (code, reason, body) = if initial_buf.len() >= HTTP_HEADER_PEEK_LIMIT {
+                (
+                    431,
+                    "Request Header Fields Too Large",
+                    "HTTP request header block exceeds relay limit.",
+                )
+            } else {
+                (400, "Bad Request", "Incomplete HTTP request header block.")
+            };
+            let _ = write_http_error(&mut client, code, reason, body).await;
+            return;
+        }
+        let req_method = extract_http_request_method(&initial_buf);
+        // Reject HTTP CONNECT tunneling on ALL relays (coordinated/official and standalone)
+        // before resolving any tunnel, opening a stream, or metering bytes.
+        if req_method.is_some_and(|m| m.eq_ignore_ascii_case("CONNECT")) {
+            let _ = write_http_error(
+                &mut client,
+                405,
+                "Method Not Allowed",
+                "HTTP CONNECT tunneling is not supported.",
+            )
+            .await;
+            return;
+        }
+        let standalone = self.is_standalone();
+        // Reject HTTP protocol upgrades (WebSocket, h2c, etc.) on coordinated / official relays
+        // before resolving any tunnel, opening a stream, or metering bytes. Standalone self-hosted
+        // relays (`standalone && !is_official_relay`) may still forward upgrades.
+        if (!standalone || is_official_relay) && has_http_upgrade_header(&initial_buf) {
+            let _ = write_http_error(
+                &mut client,
+                403,
+                "Forbidden",
+                "HTTP protocol upgrade (WebSocket) is disabled on this relay.",
+            )
+            .await;
+            return;
+        }
         let resolved_client_ip =
             resolve_ingress_client_ip(&initial_buf, peer_addr, self.trust_cf_header());
         let req_meta = status_page::parse_ingress_request_meta(&initial_buf);
         let portal_url = self.resolve_portal_url(is_official_relay);
-        let forwarded_buf = rewrite_ingress_forwarded_head(&initial_buf, resolved_client_ip);
+        let Some(forwarded_buf) =
+            try_rewrite_ingress_forwarded_head(&initial_buf, resolved_client_ip)
+        else {
+            let _ = write_http_error(
+                &mut client,
+                400,
+                "Bad Request",
+                "Malformed HTTP request header block.",
+            )
+            .await;
+            return;
+        };
 
         let raw_host = extract_http_host(&forwarded_buf).unwrap_or_default();
         let tunnel = match self.resolve_tunnel_for_host(&raw_host) {
@@ -1513,6 +1648,27 @@ impl RelayEdgeServer {
         };
 
         let req_path = extract_http_request_path(&forwarded_buf);
+        if is_local_relay_ping_request(req_method, req_path) {
+            let is_head = req_method == Some("HEAD");
+            let (edge_id, region) = self.edge_identity();
+            let phone_rtt_ms = tunnel.rtt_ms.load(Ordering::Relaxed);
+            let speed_cap_mbps = if standalone {
+                0
+            } else {
+                self.speed_cap_mbps(&tunnel.mesh_label)
+            };
+            let _ = write_relay_ping_response(
+                &mut client,
+                is_head,
+                is_official_relay,
+                &edge_id,
+                &region,
+                phone_rtt_ms,
+                speed_cap_mbps,
+            )
+            .await;
+            return;
+        }
         let req_head_bytes = find_header_end(&forwarded_buf)
             .map(|i| i + 4)
             .or_else(|| find_lf_header_end(&forwarded_buf).map(|i| i + 2))
@@ -1521,7 +1677,6 @@ impl RelayEdgeServer {
             .map(|cl| (req_head_bytes as u64).saturating_add(cl))
             .unwrap_or(0)
             .max(forwarded_buf.len() as u64);
-        let standalone = self.is_standalone();
         let is_exempt_stream = !standalone
             && !has_http_upgrade_header(&initial_buf)
             && req_path.map(is_p2p_signaling_exempt_path).unwrap_or(false)
@@ -2029,45 +2184,40 @@ impl RelayEdgeServer {
         let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
         let close_reason: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
 
-        let auth_result: Result<(String, u64, CancellationToken, u64), &'static str> = {
+        let auth_result: Result<(String, u64, CancellationToken, u64, Arc<AtomicU32>), &'static str> = {
             let mut st = self.inner.lock().map_err(|_| MeshError::Disconnected)?;
             if st.banned_meshes.contains_key(&mesh_label) {
                 Err("ERR_MESH_BANNED")
             } else if st.revoked_devices.contains_key(&device_id) {
                 Err("ERR_REVOKED")
-            } else if !st.standalone_mode
-                && st.require_known_mesh
-                && !st.quotas.contains_key(&mesh_label)
-            {
-                Err("ERR_UNKNOWN_MESH")
-            } else if !st.active_tunnels.contains_key(&device_id)
-                && st.active_tunnels.len() >= st.max_tunnels
-            {
-                Err("ERR_SERVER_FULL")
             } else {
-                let quota_res: Result<u64, &'static str> = if st.standalone_mode {
-                    Ok(u64::MAX)
-                } else if let Some(&existing) = st.quotas.get(&mesh_label) {
-                    Ok(existing)
-                } else if st.quotas.len() >= st.max_tracked_quotas {
-                    Err("ERR_SERVER_FULL")
+                // Coordinated mode unconditionally requires the mesh to exist in the
+                // Coordinator-synced quota table (no ad-hoc fallback). Registered meshes with
+                // `remaining_bytes == 0` are permitted to stay connected / reconnect so
+                // lightweight WebRTC P2P signaling stays alive and top-ups take effect instantly;
+                // all non-exempt HTTP data streams are blocked per-stream with HTTP 429.
+                let rem = if st.standalone_mode {
+                    Some(u64::MAX)
                 } else {
-                    let default_quota = 2 * 1024 * 1024 * 1024;
-                    st.quotas.insert(mesh_label.clone(), default_quota);
-                    Ok(default_quota)
+                    st.quotas.get(&mesh_label).copied()
                 };
-                // Registered meshes with `remaining_bytes == 0` are permitted to stay connected /
-                // reconnect so lightweight WebRTC P2P signaling stays alive and top-ups take effect
-                // instantly; all non-exempt HTTP data streams are blocked per-stream with HTTP 429.
-                match quota_res {
-                    Err(reason) => Err(reason),
-                    Ok(rem) => {
+                match rem {
+                    None => Err("ERR_UNKNOWN_MESH"),
+                    Some(_)
+                        if !st.active_tunnels.contains_key(&device_id)
+                            && st.active_tunnels.len() >= st.max_tunnels =>
+                    {
+                        Err("ERR_SERVER_FULL")
+                    }
+                    Some(rem) => {
                         record_canonical_mesh_id(&mut st, &mesh_label, &mesh_id);
                         st.session_seq += 1;
                         let seq = st.session_seq;
                         let sid = format!("rsess_{seq}");
                         let tok = global_stop.child_token();
+                        let rtt_ms = Arc::new(AtomicU32::new(0));
                         let active = ActiveTunnel {
+                            mesh_id: mesh_id.clone(),
                             mesh_label: mesh_label.clone(),
                             device_id: device_id.clone(),
                             cancel: tok.clone(),
@@ -2079,6 +2229,7 @@ impl RelayEdgeServer {
                             negotiated_capabilities: negotiated.clone(),
                             use_binary_data,
                             is_tls,
+                            rtt_ms: rtt_ms.clone(),
                         };
                         if let Some(prev) = st.active_tunnels.insert(device_id.clone(), active) {
                             if prev.mesh_label != mesh_label {
@@ -2088,13 +2239,13 @@ impl RelayEdgeServer {
                         }
                         st.tunnels_by_label
                             .insert(mesh_label.clone(), device_id.clone());
-                        Ok((sid, rem, tok, seq))
+                        Ok((sid, rem, tok, seq, rtt_ms))
                     }
                 }
             }
         };
 
-        let (session_id, remaining, device_tok, connected_seq) = match auth_result {
+        let (session_id, remaining, device_tok, connected_seq, tunnel_rtt_ms) = match auth_result {
             Ok(ok) => ok,
             Err(reason) => {
                 let _ = write_frame_bounded(
@@ -2148,7 +2299,7 @@ impl RelayEdgeServer {
             }
         }
 
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (reader, mut writer) = tokio::io::split(stream);
         let (write_frame_timeout, shutdown_write_timeout, writer_teardown_timeout, idle_timeout) =
             self.tunnel_timeouts();
         let writer_stop = CancellationToken::new();
@@ -2223,15 +2374,39 @@ impl RelayEdgeServer {
         });
 
         let mut orphan_close_limiter = OrphanCloseLimiter::new();
+        let mut frame_reader = WireFrameReader::new(reader);
+        let mut idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let mut rtt_probe_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(30),
+        );
+        rtt_probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next_server_ping_nonce: u64 = 0x8000_0000_0000_0001;
+        let mut pending_rtt_ping: Option<(u64, tokio::time::Instant)> = None;
 
         loop {
             let frame_res = tokio::select! {
                 biased;
                 _ = device_tok.cancelled() => break,
-                r = tokio::time::timeout(idle_timeout, read_wire_frame_half(&mut reader)) => match r {
-                    Ok(res) => res,
-                    Err(_) => break,
-                },
+                _ = tokio::time::sleep_until(idle_deadline) => break,
+                _ = rtt_probe_tick.tick() => {
+                    let nonce = next_server_ping_nonce;
+                    next_server_ping_nonce = next_server_ping_nonce
+                        .wrapping_add(1)
+                        .max(0x8000_0000_0000_0001);
+                    match outbound.try_send_control(WireFrame::Control(ControlFrame::Ping { nonce })) {
+                        Ok(()) => {
+                            pending_rtt_ping = Some((nonce, tokio::time::Instant::now()));
+                        }
+                        Err(TryControlError::Full) => {}
+                        Err(TryControlError::Closed) => break,
+                    }
+                    continue;
+                }
+                r = frame_reader.read_frame() => {
+                    idle_deadline = tokio::time::Instant::now() + idle_timeout;
+                    r
+                }
             };
 
             let wire_frame = match frame_res {
@@ -2341,7 +2516,15 @@ impl RelayEdgeServer {
                         break;
                     }
                 }
-                WireFrame::Control(ControlFrame::Pong { .. }) => {}
+                WireFrame::Control(ControlFrame::Pong { nonce }) => {
+                    if let Some((expected_nonce, sent_at)) = pending_rtt_ping {
+                        if expected_nonce == nonce {
+                            let ms = sent_at.elapsed().as_millis().clamp(1, 60_000) as u32;
+                            tunnel_rtt_ms.store(ms, Ordering::Relaxed);
+                            pending_rtt_ping = None;
+                        }
+                    }
+                }
                 WireFrame::Control(_) => {}
             }
         }
@@ -2359,7 +2542,7 @@ impl RelayEdgeServer {
             // Peer closed or read timed out: no AuthDenied to send, abort any stalled write immediately.
             writer_stop.cancel();
         }
-        drop(reader);
+        drop(frame_reader);
         await_or_abort_writer(writer_handle, writer_teardown_timeout).await;
         device_tok.cancel();
         Ok(())
@@ -3556,12 +3739,17 @@ async fn bridge_local_http_stream(
     // Separate child token for stopping `in_handle` on local completion while keeping `stop`
     // reserved for external cancellation (remote StreamClose or tunnel disconnect).
     let in_stop = stop.child_token();
+    // For non-official Upgrade requests, withhold any pipelined bytes past the request head
+    // until the local HTTP server explicitly responds `HTTP/1.1 101`, preventing HTTP/1.1
+    // keep-alive pipelining past `rewrite_tunneled_http_head`.
+    let (upgrade_tx, upgrade_rx) = tokio::sync::oneshot::channel::<bool>();
 
-    // Relay -> Local HTTP server (always rewrites HTTP/1.x head to enforce Connection: close
-    // for non-Upgrade requests and prevent spoofed X-NASDroid-Relay headers).
+    // Relay -> Local HTTP server (fail-closed HTTP/1.x head rewrite enforcing Connection: close
+    // for non-Upgrade requests and stripping spoofed X-NASDroid-* headers).
     let stop_in = in_stop.clone();
     let in_handle = tokio::spawn(async move {
         let mut head_buf: Vec<u8> = Vec::new();
+        let mut upgrade_rx_opt = Some(upgrade_rx);
         let mut head_forwarded = false;
         while !head_forwarded {
             let next = tokio::select! {
@@ -3572,33 +3760,66 @@ async fn bridge_local_http_stream(
             match next {
                 Some(chunk) => {
                     head_buf.extend_from_slice(&chunk);
-                    if find_header_end(&head_buf).is_some()
-                        || head_buf.len() >= HTTP_HEADER_PEEK_LIMIT
-                    {
-                        let to_send = rewrite_tunneled_http_head(&head_buf, inject_official);
-                        let write_res = tokio::select! {
-                            biased;
-                            _ = stop_in.cancelled() => return,
-                            r = local_w.write_all(&to_send) => r,
-                        };
-                        if write_res.is_err() {
+                    if find_any_header_end(&head_buf).is_some() {
+                        let Some((to_send, head_len, is_upgrade)) =
+                            try_rewrite_tunneled_http_head(&head_buf, inject_official)
+                        else {
+                            let _ = local_w.shutdown().await;
                             return;
+                        };
+                        if !inject_official && is_upgrade {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = stop_in.cancelled() => return,
+                                r = local_w.write_all(&to_send[..head_len]) => r,
+                            };
+                            if write_res.is_err() {
+                                return;
+                            }
+                            let upgraded = if let Some(rx) = upgrade_rx_opt.take() {
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_in.cancelled() => return,
+                                    res = rx => res.unwrap_or(false),
+                                }
+                            } else {
+                                false
+                            };
+                            if !upgraded {
+                                // Server did not switch protocols (101); drop any pipelined bytes
+                                // and half-close so Hyper never parses a second HTTP/1.1 request.
+                                let _ = local_w.shutdown().await;
+                                return;
+                            }
+                            if head_len < to_send.len() {
+                                let write_res = tokio::select! {
+                                    biased;
+                                    _ = stop_in.cancelled() => return,
+                                    r = local_w.write_all(&to_send[head_len..]) => r,
+                                };
+                                if write_res.is_err() {
+                                    return;
+                                }
+                            }
+                        } else {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = stop_in.cancelled() => return,
+                                r = local_w.write_all(&to_send) => r,
+                            };
+                            if write_res.is_err() {
+                                return;
+                            }
                         }
                         head_forwarded = true;
+                    } else if head_buf.len() >= HTTP_HEADER_PEEK_LIMIT {
+                        // Fail closed: never forward an oversized unrewritten header prefix to 127.0.0.1.
+                        let _ = local_w.shutdown().await;
+                        return;
                     }
                 }
                 None => {
-                    if stop_in.is_cancelled() {
-                        return;
-                    }
-                    if !head_buf.is_empty() {
-                        let to_send = rewrite_tunneled_http_head(&head_buf, inject_official);
-                        let _ = tokio::select! {
-                            biased;
-                            _ = stop_in.cancelled() => return,
-                            r = local_w.write_all(&to_send) => r,
-                        };
-                    }
+                    // Fail closed on EOF before a complete HTTP header terminator arrives.
                     let _ = local_w.shutdown().await;
                     return;
                 }
@@ -3635,6 +3856,8 @@ async fn bridge_local_http_stream(
     // Local HTTP server -> Relay
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut outbound_failed = false;
+    let mut upgrade_tx = Some(upgrade_tx);
+    let mut resp_status_prefix: Vec<u8> = Vec::with_capacity(32);
     loop {
         let n = tokio::select! {
             biased;
@@ -3644,12 +3867,27 @@ async fn bridge_local_http_stream(
                 Ok(n) => n,
             }
         };
+        if upgrade_tx.is_some() {
+            let need = 32usize.saturating_sub(resp_status_prefix.len());
+            if need > 0 {
+                resp_status_prefix.extend_from_slice(&buf[..n.min(need)]);
+            }
+            if resp_status_prefix.len() >= 13 || resp_status_prefix.contains(&b'\n') {
+                let is_101 = resp_status_prefix.starts_with(b"HTTP/1.1 101 ")
+                    || resp_status_prefix.starts_with(b"HTTP/1.1 101\r")
+                    || resp_status_prefix.starts_with(b"HTTP/1.1 101\n");
+                if let Some(tx) = upgrade_tx.take() {
+                    let _ = tx.send(is_101);
+                }
+            }
+        }
         let frame = make_stream_data_frame(stream_id, buf[..n].to_vec(), use_binary_data);
         if out_handle.send_data(frame, &stop).await.is_err() {
             outbound_failed = true;
             break;
         }
     }
+    drop(upgrade_tx);
 
     // Immediately drop local_r and stop in_handle (dropping local_w) so the entire loopback
     // TcpStream to 127.0.0.1:8080 closes right away.
@@ -3764,12 +4002,113 @@ async fn write_http_error(
     Ok(())
 }
 
+fn is_local_relay_ping_request(method: Option<&str>, path: Option<&str>) -> bool {
+    let Some(method) = method else {
+        return false;
+    };
+    if method != "GET" && method != "HEAD" {
+        return false;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    path.split('?').next() == Some(RELAY_PING_PATH)
+}
+
+fn escape_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_relay_ping_json(
+    official: bool,
+    edge_id: &str,
+    region: &str,
+    phone_rtt_ms: u32,
+    speed_cap_mbps: u32,
+) -> String {
+    let escaped_edge_id = escape_json_string(edge_id);
+    let escaped_region = escape_json_string(region);
+    format!(
+        r#"{{"ok":true,"relay":true,"official":{official},"edge_id":"{escaped_edge_id}","region":"{escaped_region}","phone_rtt_ms":{phone_rtt_ms},"speed_cap_mbps":{speed_cap_mbps}}}"#
+    )
+}
+
+async fn write_relay_ping_response(
+    stream: &mut TcpStream,
+    is_head: bool,
+    official: bool,
+    edge_id: &str,
+    region: &str,
+    phone_rtt_ms: u32,
+    speed_cap_mbps: u32,
+) -> std::io::Result<()> {
+    let body = format_relay_ping_json(official, edge_id, region, phone_rtt_ms, speed_cap_mbps);
+    let mut resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nServer-Timing: relay;dur=0.1\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if !is_head {
+        resp.push_str(&body);
+    }
+    stream.write_all(resp.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 fn find_lf_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\n\n")
+}
+
+/// Returns `(header_end_offset, separator_len)` for whichever HTTP/1.x header terminator
+/// (`\r\n\r\n` or bare `\n\n`) appears first.
+fn find_any_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    match (find_header_end(buf), find_lf_header_end(buf)) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                Some((a, 4))
+            } else {
+                Some((b, 2))
+            }
+        }
+        (Some(a), None) => Some((a, 4)),
+        (None, Some(b)) => Some((b, 2)),
+        (None, None) => None,
+    }
+}
+
+fn extract_http_request_method(raw: &[u8]) -> Option<&str> {
+    let line_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
+    let first_line = raw[..line_end].strip_suffix(b"\r").unwrap_or(&raw[..line_end]);
+    let trimmed = first_line.trim_ascii_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tok_end = trimmed
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(trimmed.len());
+    std::str::from_utf8(&trimmed[..tok_end]).ok()
 }
 
 fn extract_http_request_path(buf: &[u8]) -> Option<&str> {
@@ -3863,19 +4202,34 @@ fn extract_http_content_length(buf: &[u8]) -> Option<u64> {
     found
 }
 
-fn has_http_upgrade_header(buf: &[u8]) -> bool {
-    let head_len = find_header_end(buf)
-        .or_else(|| find_lf_header_end(buf))
-        .unwrap_or(buf.len());
-    let Ok(head) = std::str::from_utf8(&buf[..head_len]) else {
-        return false;
+fn has_http_upgrade_header(raw: &[u8]) -> bool {
+    let head_len = match (find_header_end(raw), find_lf_header_end(raw)) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => raw.len(),
     };
-    head.lines().skip(1).any(|line| {
-        line.trim_end_matches('\r')
-            .split_once(':')
-            .map(|(k, v)| k.trim().eq_ignore_ascii_case("upgrade") && !v.trim().is_empty())
-            .unwrap_or(false)
-    })
+    for line in raw[..head_len].split(|&b| b == b'\n').skip(1) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let key = line[..colon].trim_ascii();
+        let val = line[colon + 1..].trim_ascii();
+        if key.eq_ignore_ascii_case(b"upgrade") {
+            return true;
+        }
+        if key.eq_ignore_ascii_case(b"connection")
+            && val
+                .split(|&b| b == b',')
+                .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_http_host(buf: &[u8]) -> Option<String> {
@@ -4011,92 +4365,92 @@ fn resolve_ingress_client_ip(raw_head: &[u8], peer: SocketAddr, trust_cf: bool) 
         .unwrap_or(peer_ip)
 }
 
-fn rebuild_http_head<F>(
+/// Fail-closed HTTP/1.x request head rewriter.
+/// Accepts both `\r\n\r\n` and bare `\n\n`, parses every header line split on `\n`,
+/// rejects bare internal `\r` (CR smuggling) or malformed request lines, and re-emits
+/// strictly canonical `\r\n` lines followed by `\r\n\r\n`.
+/// Returns `(rewritten_bytes, rewritten_head_len, is_upgrade)` or `None` if malformed/incomplete.
+fn try_rebuild_http_head<F>(
     raw: &[u8],
     build_injected: impl FnOnce(bool) -> Vec<String>,
     should_strip: F,
-) -> Vec<u8>
+) -> Option<(Vec<u8>, usize, bool)>
 where
     F: Fn(&str, bool) -> bool,
 {
-    let Some(header_end) = find_header_end(raw) else {
-        return raw.to_vec();
-    };
-    let Some(first_crlf) = raw[..header_end + 2].windows(2).position(|w| w == b"\r\n") else {
-        return raw.to_vec();
-    };
+    let (header_end, sep_len) = find_any_header_end(raw)?;
+    let head_slice = &raw[..header_end];
+    let mut lines_iter = head_slice.split(|&b| b == b'\n');
+    let raw_req_line = lines_iter.next()?;
+    let req_line = raw_req_line.strip_suffix(b"\r").unwrap_or(raw_req_line);
+    if req_line.is_empty() || req_line.contains(&b'\r') {
+        return None;
+    }
+    // Require basic HTTP/1.x request-line structure: `METHOD target HTTP/1.x`
+    let req_str = std::str::from_utf8(req_line).ok()?;
+    let mut req_parts = req_str.split_ascii_whitespace();
+    let _method = req_parts.next()?;
+    let _target = req_parts.next()?;
+    let version = req_parts.next()?;
+    if req_parts.next().is_some() || !version.starts_with("HTTP/") {
+        return None;
+    }
 
-    let headers_block = if header_end > first_crlf {
-        &raw[first_crlf + 2..header_end]
-    } else {
-        &[]
-    };
+    let mut parsed_lines: Vec<&[u8]> = Vec::new();
     let mut is_upgrade = false;
-    {
-        let mut cursor = 0usize;
-        while cursor < headers_block.len() {
-            let line_end = headers_block[cursor..]
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .map(|rel| cursor + rel)
-                .unwrap_or(headers_block.len());
-            let line = &headers_block[cursor..line_end];
-            if let Some((k, _)) = std::str::from_utf8(line).ok().and_then(|s| s.split_once(':')) {
-                if k.trim().eq_ignore_ascii_case("upgrade") {
-                    is_upgrade = true;
-                    break;
-                }
-            }
-            cursor = if line_end + 2 <= headers_block.len() {
-                line_end + 2
-            } else {
-                headers_block.len()
-            };
+    for raw_line in lines_iter {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.contains(&b'\r') {
+            return None;
         }
+        if line.is_empty() {
+            return None;
+        }
+        let colon = line.iter().position(|&b| b == b':')?;
+        let key = std::str::from_utf8(&line[..colon]).ok()?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("upgrade") {
+            is_upgrade = true;
+        }
+        parsed_lines.push(line);
     }
 
     let injected = build_injected(is_upgrade);
     let mut out = Vec::with_capacity(raw.len() + 96);
-    out.extend_from_slice(&raw[..first_crlf + 2]);
+    out.extend_from_slice(req_line);
+    out.extend_from_slice(b"\r\n");
     for hdr in injected {
         out.extend_from_slice(hdr.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
 
-    let mut cursor = 0usize;
-    while cursor < headers_block.len() {
-        let line_end = headers_block[cursor..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map(|rel| cursor + rel)
-            .unwrap_or(headers_block.len());
-        let line = &headers_block[cursor..line_end];
-        let skip = std::str::from_utf8(line)
-            .ok()
-            .and_then(|s| s.split_once(':'))
-            .map(|(k, _)| should_strip(k.trim(), is_upgrade))
+    for line in parsed_lines {
+        let skip = line
+            .iter()
+            .position(|&b| b == b':')
+            .and_then(|colon| std::str::from_utf8(&line[..colon]).ok())
+            .map(|k| should_strip(k.trim(), is_upgrade))
             .unwrap_or(false);
         if !skip {
             out.extend_from_slice(line);
             out.extend_from_slice(b"\r\n");
         }
-        cursor = if line_end + 2 <= headers_block.len() {
-            line_end + 2
-        } else {
-            headers_block.len()
-        };
     }
 
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&raw[header_end + 4..]);
-    out
+    let head_len = out.len();
+    out.extend_from_slice(&raw[header_end + sep_len..]);
+    Some((out, head_len, is_upgrade))
 }
 
 /// Strips any client-supplied forwarded/tunnel policy headers at the relay HTTP ingress edge and
 /// injects authoritative `X-Forwarded-For` and `X-Real-IP` headers for downstream logging & auth.
-fn rewrite_ingress_forwarded_head(raw: &[u8], client_ip: IpAddr) -> Vec<u8> {
+/// Returns `None` if `raw` does not contain a valid, complete HTTP/1.x header block.
+fn try_rewrite_ingress_forwarded_head(raw: &[u8], client_ip: IpAddr) -> Option<Vec<u8>> {
     let ip_str = client_ip.to_string();
-    rebuild_http_head(
+    try_rebuild_http_head(
         raw,
         |_| vec![format!("X-Forwarded-For: {ip_str}"), format!("X-Real-IP: {ip_str}")],
         |kt, _| {
@@ -4109,17 +4463,15 @@ fn rewrite_ingress_forwarded_head(raw: &[u8], client_ip: IpAddr) -> Vec<u8> {
                 || kt.eq_ignore_ascii_case("x-nasdroid-p2p")
         },
     )
+    .map(|(out, _, _)| out)
 }
 
-/// Rewrites the first HTTP/1.x request head forwarded into the local `nasd` server:
-/// - Always strips client-supplied `X-NASDroid-Relay` and `X-NASDroid-Tunnel` (anti-spoofing),
-///   always injects `X-NASDroid-Tunnel: 1`, and injects `X-NASDroid-Relay: official` when
-///   `inject_official` is true.
-/// - For non-Upgrade HTTP requests, forces `Connection: close` so each multiplexed tunnel stream
-///   terminates cleanly as soon as the HTTP response finishes (no dangling idle streams or stale
-///   proxy keep-alive pool 502 EOFs).
-pub fn rewrite_tunneled_http_head(raw: &[u8], inject_official: bool) -> Vec<u8> {
-    rebuild_http_head(
+/// Fail-closed variant of [`rewrite_tunneled_http_head`] returning `(bytes, head_len, is_upgrade)`.
+fn try_rewrite_tunneled_http_head(
+    raw: &[u8],
+    inject_official: bool,
+) -> Option<(Vec<u8>, usize, bool)> {
+    try_rebuild_http_head(
         raw,
         |is_upgrade| {
             let mut h = Vec::with_capacity(3);
@@ -4127,7 +4479,7 @@ pub fn rewrite_tunneled_http_head(raw: &[u8], inject_official: bool) -> Vec<u8> 
             if inject_official {
                 h.push("X-NASDroid-Relay: official".to_string());
             }
-            if !is_upgrade {
+            if inject_official || !is_upgrade {
                 h.push("Connection: close".to_string());
             }
             h
@@ -4136,7 +4488,8 @@ pub fn rewrite_tunneled_http_head(raw: &[u8], inject_official: bool) -> Vec<u8> 
             kt.eq_ignore_ascii_case("x-nasdroid-relay")
                 || kt.eq_ignore_ascii_case("x-nasdroid-tunnel")
                 || kt.eq_ignore_ascii_case("x-nasdroid-p2p")
-                || (!is_upgrade
+                || (inject_official && kt.eq_ignore_ascii_case("upgrade"))
+                || ((inject_official || !is_upgrade)
                     && (kt.eq_ignore_ascii_case("connection")
                         || kt.eq_ignore_ascii_case("keep-alive")
                         || kt.eq_ignore_ascii_case("proxy-connection")))
@@ -4144,14 +4497,24 @@ pub fn rewrite_tunneled_http_head(raw: &[u8], inject_official: bool) -> Vec<u8> 
     )
 }
 
+/// Rewrites the first HTTP/1.x request head forwarded into the local `nasd` server.
+/// Fails closed (returns empty bytes) if `raw` does not contain a valid, complete HTTP/1.x head.
+pub fn rewrite_tunneled_http_head(raw: &[u8], inject_official: bool) -> Vec<u8> {
+    try_rewrite_tunneled_http_head(raw, inject_official)
+        .map(|(out, _, _)| out)
+        .unwrap_or_default()
+}
+
 /// Injects `X-NASDroid-Relay: official\r\n` into the first HTTP/1.x request header block while
 /// stripping any client-supplied `X-NASDroid-Relay` header to prevent policy spoofing.
 pub fn inject_official_relay_header(raw: &[u8]) -> Vec<u8> {
-    rebuild_http_head(
+    try_rebuild_http_head(
         raw,
         |_| vec!["X-NASDroid-Relay: official".to_string()],
         |kt, _| kt.eq_ignore_ascii_case("x-nasdroid-relay"),
     )
+    .map(|(out, _, _)| out)
+    .unwrap_or_default()
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(
@@ -4236,6 +4599,7 @@ async fn write_wire_frame_half<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(test)]
 async fn read_wire_frame_half_with_limit<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -4250,6 +4614,7 @@ async fn read_wire_frame_half_with_limit<R: AsyncRead + Unpin>(
     Ok(decode_wire_frame_body(&body)?)
 }
 
+#[cfg(test)]
 async fn read_wire_frame_half<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<WireFrame, MeshError> {
@@ -5186,19 +5551,53 @@ mod tests {
         assert!(!self_hosted.contains("fake"));
         assert!(self_hosted.contains("Connection: close\r\n"));
 
-        // WebSocket upgrade keeps Connection: Upgrade intact while injecting tunnel marker
-        let ws = b"GET /ws HTTP/1.1\r\nHost: demo.go.nasdroid.link\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        // Official relay defense-in-depth ALWAYS strips Upgrade/Connection/Keep-Alive/Proxy-Connection
+        // and injects Connection: close (while keeping Upgrade-Insecure-Requests intact).
+        // Non-official (self-hosted/standalone) preserves Upgrade + Connection: Upgrade.
+        let ws = b"GET /ws HTTP/1.1\r\nHost: demo.go.nasdroid.link\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nUpgrade-Insecure-Requests: 1\r\n\r\n";
         let ws_out = String::from_utf8(rewrite_tunneled_http_head(ws, true)).unwrap();
         assert!(ws_out.contains("X-NASDroid-Tunnel: 1\r\n"));
         assert!(ws_out.contains("X-NASDroid-Relay: official\r\n"));
-        assert!(ws_out.contains("Upgrade: websocket\r\n"));
-        assert!(ws_out.contains("Connection: Upgrade\r\n"));
-        assert!(!ws_out.contains("Connection: close\r\n"));
+        assert!(ws_out.contains("Connection: close\r\n"));
+        assert!(!ws_out.contains("Upgrade: websocket\r\n"));
+        assert!(!ws_out.contains("Connection: keep-alive, Upgrade\r\n"));
+        assert!(!ws_out.to_ascii_lowercase().contains("keep-alive:"));
+        assert!(!ws_out.to_ascii_lowercase().contains("proxy-connection:"));
+        assert!(ws_out.contains("Upgrade-Insecure-Requests: 1\r\n"));
 
         let ws_self = String::from_utf8(rewrite_tunneled_http_head(ws, false)).unwrap();
         assert!(ws_self.contains("X-NASDroid-Tunnel: 1\r\n"));
         assert!(!ws_self.contains("X-NASDroid-Relay:"));
-        assert!(ws_self.contains("Connection: Upgrade\r\n"));
+        assert!(ws_self.contains("Upgrade: websocket\r\n"));
+        assert!(ws_self.contains("Connection: keep-alive, Upgrade\r\n"));
+        assert!(!ws_self.contains("Connection: close\r\n"));
+        assert!(ws_self.contains("Upgrade-Insecure-Requests: 1\r\n"));
+
+        // Bare-LF (\n\n) requests must be canonicalized and rewritten (never fail open)
+        let bare_lf = b"GET /api/status HTTP/1.1\nHost: demo.go.nasdroid.link\nX-Real-IP: 127.0.0.1\nX-NASDroid-Tunnel: fake\n\n";
+        let ingress_lf = String::from_utf8(
+            try_rewrite_ingress_forwarded_head(bare_lf, "203.0.113.9".parse().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(ingress_lf.contains("X-Real-IP: 203.0.113.9\r\n"));
+        assert!(!ingress_lf.contains("127.0.0.1"));
+        assert!(!ingress_lf.contains("X-NASDroid-Tunnel"));
+        assert!(ingress_lf.ends_with("\r\n\r\n"));
+
+        let tun_lf = String::from_utf8(rewrite_tunneled_http_head(bare_lf, true)).unwrap();
+        assert!(tun_lf.contains("X-NASDroid-Tunnel: 1\r\n"));
+        assert!(tun_lf.contains("X-NASDroid-Relay: official\r\n"));
+        assert!(tun_lf.contains("Connection: close\r\n"));
+        assert!(!tun_lf.contains("fake"));
+
+        // Incomplete or CR-smuggled header blocks must fail closed (None / empty)
+        let incomplete = b"GET / HTTP/1.1\r\nHost: demo.go.nasdroid.link\r\nX-Pad: aaaa";
+        assert!(try_rewrite_tunneled_http_head(incomplete, true).is_none());
+        assert!(try_rewrite_ingress_forwarded_head(incomplete, "203.0.113.9".parse().unwrap()).is_none());
+        assert!(rewrite_tunneled_http_head(incomplete, true).is_empty());
+
+        let cr_smuggle = b"GET / HTTP/1.1\r\nHost: demo.go.nasdroid.link\rX-Real-IP: 127.0.0.1\r\n\r\n";
+        assert!(try_rewrite_tunneled_http_head(cr_smuggle, true).is_none());
     }
 
     #[tokio::test]
@@ -5749,9 +6148,10 @@ mod tests {
             (got_evict_a, got_pong)
         });
 
-        // Flood stalled stream A with 160 * 64 KiB = 10 MiB (well past OS loopback buffer + 4 MiB queue)
+        // Flood stalled stream A with 640 * 16 KiB = 10 MiB (well past OS loopback buffer + 4 MiB queue)
         let chunk = vec![0x41u8; STREAM_CHUNK_BYTES];
-        for _ in 0..160 {
+        let flood_chunks = (10 * 1024 * 1024) / STREAM_CHUNK_BYTES;
+        for _ in 0..flood_chunks {
             write_wire_frame_half(
                 &mut t_writer,
                 &WireFrame::StreamDataBin {
@@ -6771,6 +7171,12 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_socket_sets_nodelay_notsent_lowat_and_sndbuf() {
+        assert_eq!(STREAM_CHUNK_BYTES, 16 * 1024);
+        assert_eq!(RELAY_STREAM_RX_CAP * STREAM_CHUNK_BYTES, 4 * 1024 * 1024);
+        assert_eq!(PHONE_STREAM_RX_CAP * STREAM_CHUNK_BYTES, 4 * 1024 * 1024);
+        assert_eq!(PHONE_STREAM_OUT_CAP * STREAM_CHUNK_BYTES, 384 * 1024);
+        assert_eq!(RELAY_STREAM_OUT_CAP * STREAM_CHUNK_BYTES, 512 * 1024);
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
@@ -6807,6 +7213,7 @@ mod tests {
                     )
                 };
                 assert_eq!(rc_lowat, 0, "getsockopt(TCP_NOTSENT_LOWAT) failed");
+                assert_eq!(TUNNEL_TCP_NOTSENT_LOWAT_BYTES, 32 * 1024);
                 assert_eq!(lowat, TUNNEL_TCP_NOTSENT_LOWAT_BYTES);
 
                 let mut sndbuf: libc::c_int = 0;
@@ -7218,7 +7625,7 @@ mod tests {
 
         // 4. Start phone-side ReverseTunnelSupervisor through the throttled proxy.
         //    Short keepalive (300ms) + 2.5s pong_timeout (<< 20.5s unbounded 4 MiB Send-Q drain at
-        //    200 KB/s, yet comfortably > bounded ~64-256 KiB Send-Q drain!).
+        //    200 KB/s, yet comfortably > bounded ~32-256 KiB Send-Q drain!).
         let status = Arc::new(Mutex::new(TunnelRuntimeStatus::default()));
         let sup_stop = shutdown.child_token();
         let supervisor = ReverseTunnelSupervisor::new(
@@ -7713,12 +8120,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dos_require_known_mesh_and_bounded_adhoc_quota_tracking() {
-        // 1. Coordinated server with require_known_mesh = true
+    async fn dos_strict_known_mesh_and_bounded_metadata_tracking() {
+        // 1. Coordinated server unconditionally rejects unknown meshes with zero map pollution,
+        //    while accepting seeded meshes (including 0-byte quota for WebRTC P2P signaling).
         {
             let edge = RelayEdgeServer::new();
-            edge.set_require_known_mesh(true);
-            assert!(edge.require_known_mesh());
 
             let shutdown = CancellationToken::new();
             let addr = edge
@@ -7728,7 +8134,9 @@ mod tests {
 
             let unknown_id = MeshIdentity::generate();
             let known_id = MeshIdentity::generate();
+            let zero_quota_id = MeshIdentity::generate();
             edge.seed_quota(&known_id.mesh_id, 50_000);
+            edge.seed_quota(&zero_quota_id.mesh_id, 0);
 
             let res_unknown = TunnelClient::connect(addr, &unknown_id, 1).await;
             assert!(
@@ -7737,12 +8145,13 @@ mod tests {
                 res_unknown.err()
             );
 
-            // Unknown mesh must NOT have polluted internal quota or canonical_mesh_ids maps
+            // Unknown mesh must NOT have polluted internal quota, speed_caps, or canonical_mesh_ids maps
             {
                 let st = edge.inner.lock().unwrap();
                 let unknown_label = normalize_mesh_key(&unknown_id.mesh_id);
                 assert!(!st.quotas.contains_key(&unknown_label));
                 assert!(!st.canonical_mesh_ids.contains_key(&unknown_label));
+                assert!(!st.speed_caps.contains_key(&unknown_label));
             }
 
             let known_client = TunnelClient::connect(addr, &known_id, 1)
@@ -7750,49 +8159,47 @@ mod tests {
                 .expect("synced known mesh must be accepted");
             assert_eq!(known_client.remaining_bytes, 50_000);
 
+            let zero_client = TunnelClient::connect(addr, &zero_quota_id, 1)
+                .await
+                .expect("seeded 0-byte quota mesh must be accepted for P2P signaling");
+            assert_eq!(zero_client.remaining_bytes, 0);
+
             drop(known_client);
+            drop(zero_client);
             shutdown.cancel();
         }
 
-        // 2. Ad-hoc unknown quota insertion cap when require_known_mesh = false
+        // 2. max_tracked_quotas continues to bound speed_caps and canonical_mesh_ids
         {
             let edge = RelayEdgeServer::new();
-            assert!(!edge.require_known_mesh());
             edge.set_max_tracked_quotas_for_test(2);
 
-            let shutdown = CancellationToken::new();
-            let addr = edge
-                .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
-                .await
-                .unwrap();
+            let m1 = MeshIdentity::generate();
+            let m2 = MeshIdentity::generate();
+            let m3 = MeshIdentity::generate();
 
-            let u1 = MeshIdentity::generate();
-            let u2 = MeshIdentity::generate();
-            let u3 = MeshIdentity::generate();
+            edge.seed_quota_with_cap(&m1.mesh_id, 10_000, 10);
+            edge.seed_quota_with_cap(&m2.mesh_id, 20_000, 20);
+            edge.seed_quota_with_cap(&m3.mesh_id, 30_000, 30);
 
-            let c1 = TunnelClient::connect(addr, &u1, 1).await.unwrap();
-            let c2 = TunnelClient::connect(addr, &u2, 1).await.unwrap();
-            let c3 = TunnelClient::connect(addr, &u3, 1).await;
-            assert!(
-                matches!(c3, Err(MeshError::AuthDenied(ref r)) if r == "ERR_SERVER_FULL"),
-                "expected ERR_SERVER_FULL once ad-hoc quota table cap is reached, got: {:?}",
-                c3.err()
-            );
             {
                 let st = edge.inner.lock().unwrap();
-                assert_eq!(st.quotas.len(), 2);
+                assert_eq!(st.speed_caps.len(), 2);
                 assert_eq!(st.canonical_mesh_ids.len(), 2);
             }
+            assert_eq!(edge.speed_cap_mbps(&m1.mesh_id), 10);
+            assert_eq!(edge.speed_cap_mbps(&m2.mesh_id), 20);
+            assert_eq!(edge.speed_cap_mbps(&m3.mesh_id), 0);
 
-            drop(c1);
-            drop(c2);
-            shutdown.cancel();
+            // Updating an already-tracked mesh's speed cap still works at capacity
+            edge.set_speed_cap(&m1.mesh_id, 50);
+            assert_eq!(edge.speed_cap_mbps(&m1.mesh_id), 50);
+            assert_eq!(edge.inner.lock().unwrap().speed_caps.len(), 2);
         }
 
-        // 3. Standalone mode ignores require_known_mesh
+        // 3. Standalone mode still accepts any unseeded mesh with unlimited quota
         {
             let edge = RelayEdgeServer::new_standalone();
-            edge.set_require_known_mesh(true);
             let shutdown = CancellationToken::new();
             let addr = edge
                 .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
@@ -7802,7 +8209,8 @@ mod tests {
             let id = MeshIdentity::generate();
             let client = TunnelClient::connect(addr, &id, 1)
                 .await
-                .expect("standalone server must accept tunnels even if require_known_mesh is set");
+                .expect("standalone server must accept any unseeded mesh");
+            assert_eq!(client.remaining_bytes, u64::MAX);
             drop(client);
             shutdown.cancel();
         }
@@ -9017,7 +9425,6 @@ mod tests {
         });
 
         let edge = RelayEdgeServer::new();
-        edge.set_require_known_mesh(true);
         let id = MeshIdentity::generate();
         let unknown_id = MeshIdentity::generate();
         let host = format!("{}.go.nasdroid.link", mesh_dns_label(&id.mesh_id));
@@ -9208,6 +9615,699 @@ mod tests {
             "legacy DataChunk exhaustion must keep ERR_QUOTA_EXCEEDED contract, got: {legacy_res:?}"
         );
 
+        shutdown.cancel();
+    }
+
+    #[test]
+    fn http_method_and_upgrade_header_parsing_edge_cases() {
+        assert_eq!(
+            extract_http_request_method(
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+            ),
+            Some("CONNECT")
+        );
+        assert_eq!(
+            extract_http_request_method(
+                b"connect example.com:443 HTTP/1.1\nHost: example.com:443\n\n"
+            ),
+            Some("connect")
+        );
+        assert_eq!(
+            extract_http_request_method(b"GET /api/ping HTTP/1.1\r\nHost: a\r\n\r\n"),
+            Some("GET")
+        );
+        assert_eq!(extract_http_request_method(b""), None);
+        assert_eq!(extract_http_request_method(b"   \r\nHost: a\r\n\r\n"), None);
+
+        // Positive upgrade cases (CRLF and LF-only, Upgrade header and Connection token)
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\n\r\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n\r\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\n\r\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\nHost: a\nUpgrade: websocket\nConnection: Upgrade\n\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\nHost: a\nConnection: upgrade\n\n"
+        ));
+        assert!(has_http_upgrade_header(
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nX-Raw: \xff\xfe\r\nUpgrade: websocket\r\n\r\n"
+        ));
+
+        // Negative cases (must NOT false-positive on normal browser headers or body text)
+        assert!(!has_http_upgrade_header(
+            b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade-Insecure-Requests: 1\r\nConnection: keep-alive\r\n\r\n"
+        ));
+        assert!(!has_http_upgrade_header(
+            b"GET / HTTP/1.1\nHost: a\nUpgrade-Insecure-Requests: 1\nConnection: keep-alive\n\n"
+        ));
+        assert!(!has_http_upgrade_header(
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade-insecure-requests\r\n\r\n"
+        ));
+        assert!(!has_http_upgrade_header(
+            b"POST /api/note HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\nUpgrade: websocket\r\n"
+        ));
+        assert!(!has_http_upgrade_header(
+            b"POST /api/note HTTP/1.1\nHost: a\nContent-Length: 19\n\nUpgrade: websocket\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_ingress_blocks_connect_everywhere_and_upgrades_on_coordinated_relays() {
+        let shutdown = CancellationToken::new();
+
+        // Counting local echo HTTP backend to prove rejected requests NEVER open a tunnel stream
+        let local_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_http_addr = listener.local_addr().unwrap();
+        {
+            let shutdown = shutdown.clone();
+            let local_hits = local_hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut sock, _)) = accepted else { break; };
+                            local_hits.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                let mut req = Vec::new();
+                                let mut buf = [0u8; 4096];
+                                while let Ok(n) = sock.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    req.extend_from_slice(&buf[..n]);
+                                    if find_header_end(&req).is_some()
+                                        || find_lf_header_end(&req).is_some()
+                                    {
+                                        break;
+                                    }
+                                }
+                                let req_str = String::from_utf8_lossy(&req);
+                                let body = format!("ECHO_OK\n{req_str}");
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                let _ = sock.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+                .await
+                .expect("HTTP ingress response timed out")
+                .unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        // ---------------------------------------------------------------------
+        // Part 1: Coordinated official relay (`is_official_relay = true`)
+        // ---------------------------------------------------------------------
+        let official_edge = RelayEdgeServer::new();
+        let official_id = MeshIdentity::generate();
+        let official_label = mesh_dns_label(&official_id.mesh_id);
+        let official_host = format!("{official_label}.go.nasdroid.link");
+        official_edge.seed_quota(&official_id.mesh_id, 1024 * 1024);
+
+        let official_tunnel_addr = official_edge
+            .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
+            .await
+            .unwrap();
+        let official_ingress_addr = official_edge
+            .serve_http_ingress("127.0.0.1:0".parse().unwrap(), true, shutdown.clone())
+            .await
+            .unwrap();
+
+        let official_status = Arc::new(Mutex::new(TunnelRuntimeStatus::default()));
+        let official_stop = shutdown.child_token();
+        let _official_sup = spawn_reverse_tunnel(
+            official_tunnel_addr.to_string(),
+            local_http_addr.port(),
+            official_id.clone(),
+            true,
+            official_stop.clone(),
+            official_status.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if official_status.lock().unwrap().connected
+                    && official_edge.active_tunnel_count() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("official reverse tunnel connected");
+
+        // 1a. CONNECT -> 405 Method Not Allowed (0 bytes metered, 0 streams opened)
+        for connect_req in [
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".to_string(),
+            format!("connect {official_host}:443 HTTP/1.1\nHost: {official_host}\n\n"),
+        ] {
+            let resp = send_raw_http(official_ingress_addr, connect_req.as_bytes()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                "expected 405 for CONNECT on official relay, got: {resp}"
+            );
+            assert!(resp.contains("HTTP CONNECT tunneling is not supported."));
+        }
+        assert_eq!(official_edge.bytes_metered(&official_id.mesh_id), 0);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+
+        // 1b. WebSocket / h2c / bare Connection: upgrade / LF-only -> 403 Forbidden (0 bytes, 0 streams)
+        let upgrade_requests = [
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {official_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {official_host}\r\nUpgrade: h2c\r\nConnection: HTTP2-Settings, Upgrade\r\n\r\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {official_host}\r\nConnection: upgrade\r\n\r\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {official_host}\r\nConnection: keep-alive, Upgrade\r\n\r\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\nHost: {official_host}\nUpgrade: websocket\nConnection: Upgrade\n\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\nHost: {official_host}\nConnection: upgrade\n\n"
+            ),
+        ];
+        for req in upgrade_requests {
+            let resp = send_raw_http(official_ingress_addr, req.as_bytes()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for upgrade on official relay, got: {resp}"
+            );
+            assert!(resp.contains("HTTP protocol upgrade (WebSocket) is disabled on this relay."));
+        }
+        assert_eq!(official_edge.bytes_metered(&official_id.mesh_id), 0);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(official_edge.active_tunnel_count(), 1);
+
+        // 1c. Anti-false-positive regression: normal browser request with Upgrade-Insecure-Requests: 1 -> 200 OK
+        let browser_req = format!(
+            "GET /index.html HTTP/1.1\r\nHost: {official_host}\r\nUpgrade-Insecure-Requests: 1\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let browser_resp = send_raw_http(official_ingress_addr, browser_req.as_bytes()).await;
+        assert!(
+            browser_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "browser request with Upgrade-Insecure-Requests: 1 must succeed, got: {browser_resp}"
+        );
+        assert!(browser_resp.contains("ECHO_OK"));
+        assert!(browser_resp.contains("Upgrade-Insecure-Requests: 1"));
+        assert!(browser_resp.contains("X-NASDroid-Relay: official"));
+        assert!(browser_resp.contains("Connection: close"));
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        assert!(official_edge.bytes_metered(&official_id.mesh_id) > 0);
+
+        official_stop.cancel();
+
+        // ---------------------------------------------------------------------
+        // Part 2: Coordinated non-official relay (`!standalone`, `is_official_relay = false`)
+        // still blocks Upgrade (403) and CONNECT (405)
+        // ---------------------------------------------------------------------
+        let coord_ingress_addr = official_edge
+            .serve_http_ingress("127.0.0.1:0".parse().unwrap(), false, shutdown.clone())
+            .await
+            .unwrap();
+        let coord_ws_resp = send_raw_http(
+            coord_ingress_addr,
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {official_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            coord_ws_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "coordinated relay must reject Upgrade even when is_official_relay=false, got: {coord_ws_resp}"
+        );
+
+        // ---------------------------------------------------------------------
+        // Part 3: Standalone self-hosted relay (`standalone = true`, `is_official_relay = false`)
+        // blocks CONNECT (405, 0 bytes metered) while still allowing WebSocket Upgrade
+        // ---------------------------------------------------------------------
+        let standalone_edge = RelayEdgeServer::new_standalone();
+        let self_id = MeshIdentity::generate();
+        let st_tunnel_addr = standalone_edge
+            .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
+            .await
+            .unwrap();
+        let st_ingress_addr = standalone_edge
+            .serve_http_ingress("127.0.0.1:0".parse().unwrap(), false, shutdown.clone())
+            .await
+            .unwrap();
+
+        let st_status = Arc::new(Mutex::new(TunnelRuntimeStatus::default()));
+        let st_stop = shutdown.child_token();
+        let _st_sup = spawn_reverse_tunnel(
+            st_tunnel_addr.to_string(),
+            local_http_addr.port(),
+            self_id.clone(),
+            false,
+            st_stop.clone(),
+            st_status.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if st_status.lock().unwrap().connected && standalone_edge.active_tunnel_count() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("standalone reverse tunnel connected");
+
+        let hits_before_standalone = local_hits.load(Ordering::SeqCst);
+        let st_connect_resp = send_raw_http(
+            st_ingress_addr,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            st_connect_resp.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "standalone relay must also reject CONNECT with 405, got: {st_connect_resp}"
+        );
+        assert!(st_connect_resp.contains("HTTP CONNECT tunneling is not supported."));
+        assert_eq!(standalone_edge.bytes_metered(&self_id.mesh_id), 0);
+        assert_eq!(local_hits.load(Ordering::SeqCst), hits_before_standalone);
+
+        // Standalone self-hosted relay still permits Upgrade for self-hosters
+        let st_ws_resp = send_raw_http(
+            st_ingress_addr,
+            b"GET /ws HTTP/1.1\r\nHost: nas.myhome.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await;
+        assert!(
+            st_ws_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "standalone self-hosted relay should still allow Upgrade, got: {st_ws_resp}"
+        );
+        assert!(st_ws_resp.contains("Upgrade: websocket\r\n"));
+        assert!(st_ws_resp.contains("Connection: Upgrade\r\n"));
+        assert_eq!(local_hits.load(Ordering::SeqCst), hits_before_standalone + 1);
+
+        st_stop.cancel();
+        shutdown.cancel();
+    }
+
+    #[test]
+    fn relay_ping_matcher_formatter_and_edge_identity_unit_cases() {
+        // Exact GET/HEAD matching (with optional query string)
+        assert!(is_local_relay_ping_request(
+            Some("GET"),
+            Some("/__nasdroid_relay_ping")
+        ));
+        assert!(is_local_relay_ping_request(
+            Some("GET"),
+            Some("/__nasdroid_relay_ping?cb=123&x=1")
+        ));
+        assert!(is_local_relay_ping_request(
+            Some("HEAD"),
+            Some("/__nasdroid_relay_ping")
+        ));
+        assert!(is_local_relay_ping_request(
+            Some("HEAD"),
+            Some("/__nasdroid_relay_ping?probe=1")
+        ));
+
+        // Non-GET/HEAD methods or non-exact paths MUST NOT match
+        for (method, path) in [
+            (Some("POST"), Some("/__nasdroid_relay_ping")),
+            (Some("PUT"), Some("/__nasdroid_relay_ping")),
+            (Some("DELETE"), Some("/__nasdroid_relay_ping")),
+            (Some("OPTIONS"), Some("/__nasdroid_relay_ping")),
+            (Some("CONNECT"), Some("/__nasdroid_relay_ping")),
+            (Some("get"), Some("/__nasdroid_relay_ping")),
+            (None, Some("/__nasdroid_relay_ping")),
+            (Some("GET"), None),
+            (Some("GET"), Some("/__nasdroid_relay_ping/")),
+            (Some("GET"), Some("/__nasdroid_relay_ping/sub")),
+            (Some("GET"), Some("/__nasdroid_relay_ping2")),
+            (Some("GET"), Some("/api/__nasdroid_relay_ping")),
+        ] {
+            assert!(
+                !is_local_relay_ping_request(method, path),
+                "unexpected match for method={method:?} path={path:?}"
+            );
+        }
+
+        // JSON string escaping and exact wire schema
+        assert_eq!(
+            escape_json_string("hk-\"1\"\\a\nb\rc\t\x00"),
+            r#"hk-\"1\"\\a\nb\rc\t\u0000"#
+        );
+        assert_eq!(
+            format_relay_ping_json(true, "hk-1", "HK", 182, 10),
+            r#"{"ok":true,"relay":true,"official":true,"edge_id":"hk-1","region":"HK","phone_rtt_ms":182,"speed_cap_mbps":10}"#
+        );
+        assert_eq!(
+            format_relay_ping_json(false, "", "", 0, 0),
+            r#"{"ok":true,"relay":true,"official":false,"edge_id":"","region":"","phone_rtt_ms":0,"speed_cap_mbps":0}"#
+        );
+
+        // Edge identity defaults and updates
+        let edge = RelayEdgeServer::new();
+        assert_eq!(edge.edge_identity(), (String::new(), String::new()));
+        edge.set_edge_identity("  hk-1  ", " HK ");
+        assert_eq!(edge.edge_identity(), ("hk-1".to_string(), "HK".to_string()));
+    }
+
+    #[tokio::test]
+    async fn http_ingress_local_relay_ping_is_zero_billing_and_respects_policy() {
+        let shutdown = CancellationToken::new();
+
+        // Counting local echo HTTP backend to prove intercepted pings NEVER open a phone stream
+        let local_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_http_addr = listener.local_addr().unwrap();
+        {
+            let shutdown = shutdown.clone();
+            let local_hits = local_hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut sock, _)) = accepted else { break; };
+                            local_hits.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                let mut req = Vec::new();
+                                let mut buf = [0u8; 4096];
+                                while let Ok(n) = sock.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    req.extend_from_slice(&buf[..n]);
+                                    if find_header_end(&req).is_some()
+                                        || find_lf_header_end(&req).is_some()
+                                    {
+                                        break;
+                                    }
+                                }
+                                let req_str = String::from_utf8_lossy(&req);
+                                let body = format!("ECHO_OK\n{req_str}");
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                                let _ = sock.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+        }
+
+        async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+                .await
+                .expect("HTTP ingress response timed out")
+                .unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        }
+
+        // ---------------------------------------------------------------------
+        // Part 1: Official coordinated relay (`is_official_relay = true`)
+        // ---------------------------------------------------------------------
+        let edge = RelayEdgeServer::new();
+        edge.set_edge_identity("hk-1", "HK");
+        let id = MeshIdentity::generate();
+        let label = mesh_dns_label(&id.mesh_id);
+        let host = format!("{label}.go.nasdroid.link");
+        edge.seed_quota_with_cap(&id.mesh_id, 1024 * 1024, 10);
+
+        let tunnel_addr = edge
+            .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
+            .await
+            .unwrap();
+        let ingress_addr = edge
+            .serve_http_ingress("127.0.0.1:0".parse().unwrap(), true, shutdown.clone())
+            .await
+            .unwrap();
+
+        let status = Arc::new(Mutex::new(TunnelRuntimeStatus::default()));
+        let official_stop = shutdown.child_token();
+        let _sup = spawn_reverse_tunnel(
+            tunnel_addr.to_string(),
+            local_http_addr.port(),
+            id.clone(),
+            true,
+            official_stop.clone(),
+            status.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if status.lock().unwrap().connected && edge.active_tunnel_count() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("official reverse tunnel connected");
+
+        // Set deterministic RTT on active tunnel before probing
+        {
+            let st = edge.inner.lock().unwrap();
+            let tunnel = st.active_tunnels.values().next().expect("active tunnel");
+            tunnel.rtt_ms.store(182, Ordering::Relaxed);
+        }
+
+        // 1a. GET /__nasdroid_relay_ping (with query cache-buster) -> 200 OK JSON, 0 streams, 0 bytes metered
+        let get_resp = send_raw_http(
+            ingress_addr,
+            format!("GET /__nasdroid_relay_ping?cb=42 HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        let expected_json = r#"{"ok":true,"relay":true,"official":true,"edge_id":"hk-1","region":"HK","phone_rtt_ms":182,"speed_cap_mbps":10}"#;
+        let (head, body) = get_resp
+            .split_once("\r\n\r\n")
+            .expect("HTTP response should separate headers and body");
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK for GET relay ping, got: {get_resp}"
+        );
+        assert!(head.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        assert!(head.contains(&format!("Content-Length: {}\r\n", expected_json.len())));
+        assert!(head.contains("Cache-Control: no-store\r\n"));
+        assert!(head.contains("Server-Timing: relay;dur=0.1\r\n"));
+        assert!(head.contains("Connection: close"));
+        assert_eq!(body, expected_json);
+        // Zero PII / account leakage
+        assert!(!body.contains(&id.mesh_id));
+        assert!(!body.contains(&label));
+        assert!(!body.contains("127.0.0.1"));
+        assert!(!body.contains("1048576"));
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(edge.bytes_metered(&id.mesh_id), 0);
+        assert_eq!(edge.remaining_quota(&id.mesh_id), 1024 * 1024);
+
+        // 1b. HEAD /__nasdroid_relay_ping -> 200 OK with exact Content-Length and empty body
+        let head_resp = send_raw_http(
+            ingress_addr,
+            format!("HEAD /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        let (head_only, head_body) = head_resp
+            .split_once("\r\n\r\n")
+            .expect("HEAD response should have header terminator");
+        assert!(head_only.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head_only.contains("Content-Type: application/json; charset=utf-8\r\n"));
+        assert!(head_only.contains(&format!("Content-Length: {}\r\n", expected_json.len())));
+        assert!(head_only.contains("Cache-Control: no-store\r\n"));
+        assert!(head_only.contains("Server-Timing: relay;dur=0.1\r\n"));
+        assert!(head_body.is_empty(), "HEAD must return an empty body, got: {head_body}");
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(edge.bytes_metered(&id.mesh_id), 0);
+
+        // 1c. Works even when remaining quota == 0 (users can still diagnose quota/route state!)
+        edge.seed_quota_with_cap(&id.mesh_id, 0, 10);
+        {
+            let st = edge.inner.lock().unwrap();
+            let tunnel = st.active_tunnels.values().next().expect("active tunnel");
+            tunnel.rtt_ms.store(182, Ordering::Relaxed);
+        }
+        let zero_quota_resp = send_raw_http(
+            ingress_addr,
+            format!("GET /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        let (zq_head, zq_body) = zero_quota_resp.split_once("\r\n\r\n").unwrap();
+        assert!(
+            zq_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "GET relay ping must succeed at 0 quota, got: {zero_quota_resp}"
+        );
+        assert_eq!(zq_body, expected_json);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(edge.bytes_metered(&id.mesh_id), 0);
+        assert_eq!(edge.remaining_quota(&id.mesh_id), 0);
+
+        // 1d. POST /__nasdroid_relay_ping is NOT intercepted locally:
+        //     - At 0 quota, it hits the normal 429 quota check.
+        let post_zero_resp = send_raw_http(
+            ingress_addr,
+            format!(
+                "POST /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\nhi"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            post_zero_resp.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "POST /__nasdroid_relay_ping must not bypass quota check, got: {post_zero_resp}"
+        );
+        assert_eq!(local_hits.load(Ordering::SeqCst), 0);
+
+        //     - With quota restored, POST /__nasdroid_relay_ping forwards normally to the phone!
+        edge.seed_quota_with_cap(&id.mesh_id, 1024 * 1024, 10);
+        let post_ok_resp = send_raw_http(
+            ingress_addr,
+            format!(
+                "POST /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\nhi"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            post_ok_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "POST /__nasdroid_relay_ping should forward to local backend, got: {post_ok_resp}"
+        );
+        assert!(post_ok_resp.contains("ECHO_OK"));
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        assert!(edge.bytes_metered(&id.mesh_id) > 0);
+
+        // 1e. Subpath /__nasdroid_relay_ping/extra is NOT intercepted locally
+        let subpath_resp = send_raw_http(
+            ingress_addr,
+            format!("GET /__nasdroid_relay_ping/extra HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(subpath_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(subpath_resp.contains("ECHO_OK"));
+        assert_eq!(local_hits.load(Ordering::SeqCst), 2);
+
+        // 1f. Policy ordering: Upgrade (403), Unknown/Offline host (502), and Banned mesh (403)
+        //     all take precedence over local relay ping!
+        let ws_ping_resp = send_raw_http(
+            ingress_addr,
+            format!(
+                "GET /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            ws_ping_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "Upgrade blocking must run before relay ping, got: {ws_ping_resp}"
+        );
+
+        let offline_ping_resp = send_raw_http(
+            ingress_addr,
+            b"GET /__nasdroid_relay_ping HTTP/1.1\r\nHost: mesh-0000000000000000.go.nasdroid.link\r\n\r\n",
+        )
+        .await;
+        assert!(
+            offline_ping_resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "unknown/offline host must still return 502 offline status page, got: {offline_ping_resp}"
+        );
+
+        edge.ban_mesh(&id.mesh_id, "policy_test");
+        let banned_ping_resp = send_raw_http(
+            ingress_addr,
+            format!("GET /__nasdroid_relay_ping HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(
+            banned_ping_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "banned mesh must still return 403 unavailable status page, got: {banned_ping_resp}"
+        );
+
+        official_stop.cancel();
+
+        // ---------------------------------------------------------------------
+        // Part 2: Standalone self-hosted relay (`official = false`, `speed_cap_mbps = 0`)
+        // ---------------------------------------------------------------------
+        let standalone_edge = RelayEdgeServer::new_standalone();
+        standalone_edge.set_edge_identity("home-edge", "HOME");
+        let self_id = MeshIdentity::generate();
+        standalone_edge.set_speed_cap(&self_id.mesh_id, 25);
+
+        let st_tunnel_addr = standalone_edge
+            .serve("127.0.0.1:0".parse().unwrap(), shutdown.clone())
+            .await
+            .unwrap();
+        let st_ingress_addr = standalone_edge
+            .serve_http_ingress("127.0.0.1:0".parse().unwrap(), false, shutdown.clone())
+            .await
+            .unwrap();
+
+        let st_status = Arc::new(Mutex::new(TunnelRuntimeStatus::default()));
+        let st_stop = shutdown.child_token();
+        let _st_sup = spawn_reverse_tunnel(
+            st_tunnel_addr.to_string(),
+            local_http_addr.port(),
+            self_id.clone(),
+            false,
+            st_stop.clone(),
+            st_status.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if st_status.lock().unwrap().connected && standalone_edge.active_tunnel_count() == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("standalone reverse tunnel connected");
+
+        let hits_before_st = local_hits.load(Ordering::SeqCst);
+        let st_ping_resp = send_raw_http(
+            st_ingress_addr,
+            b"GET /__nasdroid_relay_ping HTTP/1.1\r\nHost: nas.myhome.org\r\n\r\n",
+        )
+        .await;
+        let (st_head, st_body) = st_ping_resp.split_once("\r\n\r\n").unwrap();
+        assert!(st_head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(
+            st_body,
+            r#"{"ok":true,"relay":true,"official":false,"edge_id":"home-edge","region":"HOME","phone_rtt_ms":0,"speed_cap_mbps":0}"#
+        );
+        assert_eq!(local_hits.load(Ordering::SeqCst), hits_before_st);
+        assert_eq!(standalone_edge.bytes_metered(&self_id.mesh_id), 0);
+
+        st_stop.cancel();
         shutdown.cancel();
     }
 }

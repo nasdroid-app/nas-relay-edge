@@ -8,12 +8,12 @@ use tokio_util::sync::CancellationToken;
 /// Maximum queued control frames (`Ping`, `Pong`, `StreamOpen`, `StreamClose`, `QuotaStatus`).
 pub(crate) const CONTROL_QUEUE_CAP: usize = 512;
 
-/// Per-stream outbound data queue depth on the phone (`6 * 64 KiB = 384 KiB`).
+/// Per-stream outbound data queue depth on the phone (`24 * 16 KiB = 384 KiB`).
 /// Small enough to prevent loopback bufferbloat while preserving full WAN throughput.
-pub(crate) const PHONE_STREAM_OUT_CAP: usize = 6;
+pub(crate) const PHONE_STREAM_OUT_CAP: usize = 24;
 
-/// Per-stream outbound data queue depth on `relay-edge` (`8 * 64 KiB = 512 KiB`).
-pub(crate) const RELAY_STREAM_OUT_CAP: usize = 8;
+/// Per-stream outbound data queue depth on `relay-edge` (`32 * 16 KiB = 512 KiB`).
+pub(crate) const RELAY_STREAM_OUT_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TryControlError {
