@@ -88,16 +88,50 @@ cargo build --release --bin nas-relay-edge
 
 ---
 
-## Custom Domain & HTTPS Setup
+## How Remote Access Works (End-to-End)
 
-1. Point an `A` (and optional `AAAA`) record for `nas.yourdomain.com` directly to your VPS IP (DNS Only / unproxied so TCP `:7443` reaches your VPS directly).
-2. Put a reverse proxy in front of `127.0.0.1:7480` for automatic HTTPS (see ready-to-use templates in [`deploy/reverse-proxy/`](deploy/reverse-proxy/)).
-3. In the NASDroid app:
-   - Open **Share → Web Console → Remote Access → Self-Hosted Relay**
-   - Enter `nas.yourdomain.com` (omit `:7443` when using the default tunnel port `7443` so generated remote & share links resolve cleanly to `https://nas.yourdomain.com`)
-   - Tap **Connect**
+Your home phone sits behind router NAT/CGNAT with no public IPv4. Once `nas-relay-edge` is running on your VPS, your phone opens an outbound **TLS 1.3 reverse tunnel** to TCP `:7443`, and every remote client reaches your phone straight through your VPS domain (or tries direct WebRTC P2P via UDP `:3478` for large browser transfers):
+
+```text
+Away-from-home Browser / iPhone PWA / Obsidian / Infuse / Claude / Restic
+        │  HTTPS :443  (https://nas.yourdomain.com, /dav/, /mcp, /opds, /s3/)
+        ▼
+  Your VPS  (Caddy or Nginx :443 ──▶ nas-relay-edge 127.0.0.1:7480)
+        ▲  Outbound TLS 1.3 reverse tunnel from phone (TCP :7443)
+        │  + UDP :3478 STUN responder for direct browser WebRTC P2P
+  Your Android Phone at Home (NASDroid)
+```
+
+### Step 1: Point a Domain & Add HTTPS (or Test With Bare IP First)
+
+- **Recommended (Custom Domain + HTTPS):**
+  1. Point an `A` (and optional `AAAA`) record for `nas.yourdomain.com` directly to your VPS IP (**DNS Only / unproxied**, so TCP `:7443` reaches your VPS directly).
+  2. Put Caddy or Nginx in front of `127.0.0.1:7480` for automatic HTTPS (ready-to-use configs in [`deploy/reverse-proxy/`](deploy/reverse-proxy/)).
+- **Quick Test Without a Domain (Bare IP):**
+  - Open TCP `:7443` and `:7480` on your VPS firewall (`NAS_RELAY_HTTP_LISTEN=0.0.0.0:7480`). Standalone mode automatically routes bare-IP HTTP requests (`http://<VPS_IP>:7480`) to your connected phone—great for verifying the tunnel before setting up TLS.
+
+### Step 2: Connect the NASDroid App to Your VPS
+
+1. Open **NASDroid → Share → Web Console → Remote Access → Self-Hosted Relay**.
+2. Enter `nas.yourdomain.com` (omit `:7443` when using the default tunnel port `7443` so generated share & protocol links resolve cleanly to `https://nas.yourdomain.com`; for bare-IP testing enter `<VPS_IP>:7443`).
+3. Tap **Connect**.
+
+### Step 3: Open Your Phone From Anywhere
+
+In standalone mode (`NAS_RELAY_STANDALONE=true`), a single connected phone is routed automatically on your custom domain (or bare IP)—no device ID or subdomain needed:
+
+| What You Want to Do | Remote URL to Enter | Clients |
+|---|---|---|
+| **Web Console & iPhone/iPad PWA** | `https://nas.yourdomain.com` *(bare IP test: `http://<VPS_IP>:7480`)* | Chrome, Safari (`Add to Home Screen`), Edge *(auto-upgrades large transfers to WebRTC P2P when possible)* |
+| **WebDAV Folder Sync / Mount** | `https://nas.yourdomain.com/dav/` | Obsidian (Remotely Save), Infuse, macOS Finder, RaiDrive |
+| **AI MCP Server (OAuth 2.1 / Bearer)** | `https://nas.yourdomain.com/mcp` | Claude Custom Connectors, Cursor, Windsurf |
+| **Personal Music (OpenSubsonic)** | `https://nas.yourdomain.com` | Symfonium, Amperfy (iOS/CarPlay), Feishin, Stream Music |
+| **Wireless E-Books (OPDS 1.2)** | `https://nas.yourdomain.com/opds` | KOReader, Moon+ Reader, PocketBook, Panels |
+| **S3-Compatible Backups** | `https://nas.yourdomain.com/s3/` | Restic, rclone (`force_path_style = true`), Obsidian |
 
 **Hosting multiple phones on one VPS?** Point `*.nas.yourdomain.com` to your VPS with a wildcard TLS certificate; each phone is routed automatically by its `mesh-<id>.nas.yourdomain.com` hostname.
+
+> Note: Raw LAN-only protocols (`SMB :4450`, `SFTP :2222`, `FTP :2121`, `DLNA`) stay local to your LAN (or your own WireGuard / Tailscale VPN). Every HTTP-based service above works seamlessly over your self-hosted HTTPS relay.
 
 ---
 
