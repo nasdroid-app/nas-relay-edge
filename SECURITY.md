@@ -2,7 +2,7 @@
 
 ## Threat Model & Self-Audit
 
-Read our full security model, server data visibility table, minimal permissions disclosure, and 5-minute packet-capture self-audit guide at:
+Read our full security model, server data visibility table, minimal permissions disclosure, and network isolation guide at:
 
 - **https://nasdroid.com/security**
 

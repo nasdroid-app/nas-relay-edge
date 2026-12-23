@@ -5,7 +5,7 @@ Standalone Rust TLS 1.3 reverse-tunnel & UDP STUN relay server (`nas-relay-edge`
 - **Website:** https://nasdroid.com
 - **Self-Host Guide:** https://nasdroid.com/self-host
 - **Android App Releases & SHA-256:** https://nasdroid.com/releases
-- **Security Model & 5-Minute Self-Audit:** https://nasdroid.com/security
+- **Security & Privacy Boundaries:** https://nasdroid.com/security
 - **Main App Hub, Playbooks & Issue Tracker:** https://github.com/nasdroid-app/nasdroid
 
 ---
